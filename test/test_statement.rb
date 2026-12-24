@@ -76,6 +76,17 @@ class StatementTest < Minitest::Test
     assert_nil(results.first['tinyint'])
   end
 
+  def test_bind_keeps_previous_values_on_error
+    @insert_statement.bind({ text: 'old', int: 1 })
+
+    assert_raises(RangeError) { @insert_statement.bind({ text: 'new', int: 2**31 }) }
+
+    results = insert_and_get_results
+
+    assert_equal('old', results.first['text'])
+    assert_equal(1, results.first['int'])
+  end
+
   def test_bind_tinyint
     # invalid value
     assert_raises(RangeError) { @insert_statement.bind(tinyint: -2**7 - 1) }

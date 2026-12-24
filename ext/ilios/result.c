@@ -45,6 +45,10 @@ static VALUE result_next_page(VALUE self)
     CassFuture *result_future;
     CassError error_code;
 
+    // Handle pending interrupts first. One that is raised right after sending
+    // would leave the executed statement in use by the driver.
+    rb_thread_check_ints();
+
     rb_check_frozen(self);
     GET_RESULT(self, cassandra_result);
 
@@ -59,8 +63,8 @@ static VALUE result_next_page(VALUE self)
     // the paging state cannot race with the driver's IO thread.
     cass_statement_set_paging_state(cassandra_result->executed_statement, cassandra_result->result);
 
-    result_future = nogvl_session_execute(cassandra_session->session, cassandra_result->executed_statement);
-    nogvl_future_wait(result_future);
+    result_future = cass_session_execute(cassandra_session->session, cassandra_result->executed_statement);
+    nogvl_future_wait_or_free(result_future);
 
     error_code = cass_future_error_code(result_future);
     if (error_code != CASS_OK) {

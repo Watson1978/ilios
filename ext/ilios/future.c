@@ -86,6 +86,30 @@ static inline VALUE future_queue_pop(future_thread_pool *pool)
     return rb_funcall(pool->queue, id_pop, 0);
 }
 
+// A malformed response can complete a prepare request without an error but also
+// without a prepared statement.
+static bool future_succeeded(CassandraFuture *cassandra_future)
+{
+    if (cass_future_error_code(cassandra_future->future) != CASS_OK) {
+        return false;
+    }
+    if (cassandra_future->kind != prepare_async) {
+        return true;
+    }
+    if (cassandra_future->prepared == NULL) {
+        cassandra_future->prepared = cass_future_get_prepared(cassandra_future->future);
+    }
+    return cassandra_future->prepared != NULL;
+}
+
+static VALUE future_error_new(CassandraFuture *cassandra_future)
+{
+    if (cass_future_error_code(cassandra_future->future) == CASS_OK) {
+        return ilios_no_prepared_error_new();
+    }
+    return ilios_future_error_new(eExecutionError, NULL, cassandra_future->future);
+}
+
 static void future_result_success_yield(CassandraFuture *cassandra_future)
 {
     VALUE obj;
@@ -99,10 +123,8 @@ static void future_result_success_yield(CassandraFuture *cassandra_future)
                     VALUE cassandra_statement_obj;
 
                     cassandra_statement_obj = CREATE_STATEMENT(cassandra_statement);
-                    cassandra_statement->prepared = cass_future_get_prepared(cassandra_future->future);
-                    if (cassandra_statement->prepared == NULL) {
-                        rb_raise(eExecutionError, "Unable to prepare query: no prepared statement was returned");
-                    }
+                    cassandra_statement->prepared = cassandra_future->prepared;
+                    cassandra_future->prepared = NULL;
                     cassandra_statement->statement = cass_prepared_bind(cassandra_statement->prepared);
                     cassandra_statement->session_obj = cassandra_future->session_obj;
 
@@ -140,7 +162,7 @@ static void future_result_failure_yield(CassandraFuture *cassandra_future)
 {
     if (cassandra_future->on_failure_block) {
         if (rb_proc_arity(cassandra_future->on_failure_block)) {
-            VALUE error = ilios_future_error_new(eExecutionError, NULL, cassandra_future->future);
+            VALUE error = future_error_new(cassandra_future);
 
             rb_proc_call_with_block(cassandra_future->on_failure_block, 1, &error, Qnil);
         } else {
@@ -156,7 +178,7 @@ static VALUE future_result_yielder_synchronize(VALUE future)
     GET_FUTURE(future, cassandra_future);
 
     if (!cassandra_future->yielded) {
-        if (cass_future_error_code(cassandra_future->future) == CASS_OK) {
+        if (future_succeeded(cassandra_future)) {
             if (cassandra_future->on_success_block) {
                 cassandra_future->yielded = true;
                 future_result_success_yield(cassandra_future);
@@ -286,6 +308,7 @@ VALUE future_create(CassFuture *future, VALUE session, VALUE statement, future_k
     cassandra_future->kind = kind;
     cassandra_future->future = future;
     cassandra_future->executed_statement = NULL;
+    cassandra_future->prepared = NULL;
     cassandra_future->session_obj = session;
     cassandra_future->statement_obj = statement;
     cassandra_future->proc_mutex = rb_mutex_new();
@@ -318,7 +341,7 @@ static VALUE future_on_success_synchronize(VALUE future)
             uv_sem_post(&cassandra_future->sem);
         }
         if (!cassandra_future->yielded &&
-            cass_future_error_code(cassandra_future->future) == CASS_OK) {
+            future_succeeded(cassandra_future)) {
             cassandra_future->yielded = true;
             future_result_success_yield(cassandra_future);
         }
@@ -378,7 +401,7 @@ static VALUE future_on_failure_synchronize(VALUE future)
             uv_sem_post(&cassandra_future->sem);
         }
         if (!cassandra_future->yielded &&
-            cass_future_error_code(cassandra_future->future) != CASS_OK) {
+            !future_succeeded(cassandra_future)) {
             cassandra_future->yielded = true;
             future_result_failure_yield(cassandra_future);
         }
@@ -466,6 +489,9 @@ static void future_destroy(void *ptr)
         // Safe even if the request is still in flight: the driver's request
         // holds its own reference to the statement internals.
         cass_statement_free(cassandra_future->executed_statement);
+    }
+    if (cassandra_future->prepared) {
+        cass_prepared_free(cassandra_future->prepared);
     }
     uv_sem_destroy(&cassandra_future->sem);
     xfree(cassandra_future);

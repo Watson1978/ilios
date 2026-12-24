@@ -90,6 +90,13 @@ VALUE ilios_error_new(VALUE exception_class, VALUE message, CassError error_code
     return error;
 }
 
+VALUE ilios_no_prepared_error_new(void)
+{
+    VALUE message = rb_utf8_str_new_cstr("Unable to prepare query: no prepared statement was returned");
+
+    return ilios_error_new(eExecutionError, message, CASS_ERROR_LIB_UNEXPECTED_RESPONSE);
+}
+
 VALUE ilios_future_error_new(VALUE exception_class, const char *prefix, CassFuture *future)
 {
     CassError error_code;

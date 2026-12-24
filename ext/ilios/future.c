@@ -55,7 +55,7 @@ static void future_thread_pool_prepare_thread(future_thread_pool *pool)
         }
         if (!pool->thread[i] || !RTEST(status)) {
             pool->thread[i] = rb_thread_create(future_result_yielder_thread, (void*)pool);
-            rb_funcall(pool->thread[i], id_report_on_exception, 1, Qtrue);
+            rb_funcall(pool->thread[i], id_set_report_on_exception, 1, Qtrue);
         }
     }
 }
@@ -196,13 +196,83 @@ static VALUE future_result_yielder(VALUE future)
     return rb_ensure(future_result_yielder_body, future, future_result_yielder_ensure, future);
 }
 
+static bool future_exception_terminates_thread(VALUE error)
+{
+    VALUE thread = rb_thread_current();
+
+    // Ruby re-raises these in the main thread once this thread has terminated.
+    if (rb_obj_is_kind_of(error, rb_eSystemExit) ||
+        RTEST(ruby_debug) ||
+        RTEST(rb_funcall(rb_cThread, id_abort_on_exception, 0)) ||
+        RTEST(rb_funcall(thread, id_abort_on_exception, 0))) {
+        return true;
+    }
+
+    // The thread is being killed and an ensure clause raised the exception.
+    // Rescuing it would cancel the kill and block the process from exiting.
+    return RTEST(rb_str_equal(rb_str_new_cstr("aborting"), rb_funcall(thread, id_status, 0)));
+}
+
+static VALUE future_report_exception_rescue(VALUE fallback, VALUE error)
+{
+    if (future_exception_terminates_thread(error)) {
+        rb_exc_raise(error);
+    }
+    return fallback;
+}
+
+static VALUE future_full_message(VALUE error)
+{
+    return rb_obj_as_string(rb_funcall(error, id_full_message, 0));
+}
+
+static VALUE future_report_exception(VALUE error)
+{
+    VALUE report = rb_sprintf("%+"PRIsVALUE" raised an exception in a callback:\n", rb_thread_current());
+    VALUE message = rb_rescue2(future_full_message, error,
+                               future_report_exception_rescue, rb_any_to_s(error),
+                               rb_eException, (VALUE)0);
+
+    // Write everything at once. The process may exit as soon as #await returns,
+    // which would cut off a second write.
+    rb_str_cat(report, RSTRING_PTR(message), RSTRING_LEN(message));
+    RB_GC_GUARD(message);
+    rb_io_puts(1, &report, rb_gv_get("$stderr"));
+    return Qnil;
+}
+
+static VALUE future_result_yielder_rescue(VALUE future, VALUE error)
+{
+    VALUE thread = rb_thread_current();
+    VALUE report_on_exception = rb_funcall(thread, id_report_on_exception, 0);
+
+    if (future_exception_terminates_thread(error)) {
+        rb_exc_raise(error);
+    }
+
+    // A callback can turn this off for its own exception. Turn it on again, or
+    // later callbacks on this thread would fail silently.
+    rb_funcall(thread, id_set_report_on_exception, 1, Qtrue);
+
+    if (RTEST(report_on_exception)) {
+        rb_rescue2(future_report_exception, error,
+                   future_report_exception_rescue, Qnil,
+                   rb_eException, (VALUE)0);
+    }
+    return Qnil;
+}
+
 static VALUE future_result_yielder_thread(void *arg)
 {
     future_thread_pool *pool = (future_thread_pool *)arg;
 
     while (1) {
         VALUE future = future_queue_pop(pool);
-        future_result_yielder(future);
+        // Dead threads are only replaced on the next push, so keep this one alive
+        // for the futures that are already queued.
+        rb_rescue2(future_result_yielder, future,
+                   future_result_yielder_rescue, future,
+                   rb_eException, (VALUE)0);
     }
     return Qnil;
 }

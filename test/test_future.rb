@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative 'helper'
+require 'timeout'
 
 class FutureTest < Minitest::Test
   def test_await
@@ -161,5 +162,91 @@ class FutureTest < Minitest::Test
     future.await
 
     assert_equal(1, count)
+  end
+
+  def test_callback_exceptions_do_not_stop_queued_futures
+    all_registered = Queue.new
+
+    capture_io do
+      futures = Array.new(20) do
+        execute_with_pooled_callback do
+          all_registered.pop
+          raise(StandardError, 'error in callback')
+        end
+      end
+      all_registered.close
+
+      waiter = Thread.new { futures.each(&:await) }
+
+      assert(waiter.join(30), 'Future#await did not return')
+      # #await can return before the exception is reported.
+      Timeout.timeout(30) { sleep(0.01) until $stderr.string.scan('error in callback').size == 20 }
+    ensure
+      all_registered.close
+    end
+  end
+
+  def test_killed_pool_thread_terminates_even_if_ensure_raises
+    started = Queue.new
+
+    capture_io do
+      execute_with_pooled_callback do
+        started << Thread.current
+        sleep
+      ensure
+        raise(StandardError, 'error in ensure')
+      end
+      thread = started.pop
+      thread.kill
+
+      assert_raises(StandardError) { thread.join(30) }
+    end
+  end
+
+  def test_exit_in_callback_reaches_main_thread
+    error = assert_raises(SystemExit) do
+      sleep_with_pooled_callback { exit(3) }
+    end
+
+    assert_equal(3, error.status)
+  end
+
+  def test_abort_on_exception_in_callback_reaches_main_thread
+    assert_raises(StandardError) do
+      sleep_with_pooled_callback do
+        Thread.current.report_on_exception = false
+        Thread.current.abort_on_exception = true
+        raise(StandardError, 'error in callback')
+      end
+    end
+  end
+
+  private
+
+  # A future that is already completed runs its callback in the registering
+  # thread, so register again until the callback is left to the thread pool.
+  def execute_with_pooled_callback
+    @statement ||= Ilios::Cassandra.session.prepare('SELECT * FROM ilios.test;')
+    registering_thread = Thread.current
+
+    100.times do
+      ran_inline = false
+      future = Ilios::Cassandra.session.execute_async(@statement)
+      future.on_success do
+        if Thread.current == registering_thread
+          ran_inline = true
+        else
+          yield
+        end
+      end
+      return future unless ran_inline
+    end
+
+    flunk('Every future was completed before its callback was registered')
+  end
+
+  def sleep_with_pooled_callback(&)
+    execute_with_pooled_callback(&)
+    sleep(30)
   end
 end

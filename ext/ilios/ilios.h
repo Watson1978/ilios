@@ -126,7 +126,11 @@ extern VALUE id_new;
 extern VALUE id_push;
 extern VALUE id_pop;
 extern VALUE id_alive;
+extern VALUE id_status;
+extern VALUE id_abort_on_exception;
 extern VALUE id_report_on_exception;
+extern VALUE id_set_report_on_exception;
+extern VALUE id_full_message;
 extern VALUE id_code;
 extern VALUE sym_unsupported_column_type;
 

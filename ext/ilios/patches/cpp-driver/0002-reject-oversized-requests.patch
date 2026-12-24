@@ -1,0 +1,21 @@
+--- a/src/request_callback.cpp
++++ b/src/request_callback.cpp
+@@ -79,6 +79,18 @@
+   }
+ 
+   int32_t result = req->encode(version, this, bufs);
++
++  // The int32_t lengths wrap around for large requests, and the server would
++  // read the rest of the body as new frames. So add up the buffer sizes instead.
++  uint64_t body_size = 0;
++  for (size_t i = index + 1; i < bufs->size(); ++i) {
++    body_size += (*bufs)[i].size();
++  }
++  if (body_size > CASS_INT32_MAX - CASS_HEADER_SIZE_V3) {
++    on_error(CASS_ERROR_LIB_MESSAGE_ENCODE, "The request is too large");
++    return Request::REQUEST_ERROR_NO_DATA_WRITTEN;
++  }
++
+   if (result < 0) return result;
+   length += result;
+ 

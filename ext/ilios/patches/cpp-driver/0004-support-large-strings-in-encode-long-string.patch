@@ -1,0 +1,13 @@
+--- a/src/buffer.hpp
++++ b/src/buffer.hpp
+@@ -121,8 +121,8 @@
+     return offset + sizeof(double);
+   }
+ 
+-  size_t encode_long_string(size_t offset, const char* value, int32_t size) {
+-    size_t pos = encode_int32(offset, size);
++  size_t encode_long_string(size_t offset, const char* value, size_t size) {
++    size_t pos = encode_int32(offset, static_cast<int32_t>(size));
+     return copy(pos, value, size);
+   }
+ 

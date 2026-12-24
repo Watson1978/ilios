@@ -594,6 +594,7 @@ static VALUE statement_bind(VALUE self, VALUE hash)
 
 /**
  * Sets the statement's page size. The default is +10000+.
+ * Paging is disabled if it is zero or negative.
  *
  * @param page_size [Integer] A page size.
  * @return [Cassandra::Statement] self.
@@ -601,10 +602,17 @@ static VALUE statement_bind(VALUE self, VALUE hash)
 static VALUE statement_page_size(VALUE self, VALUE page_size)
 {
     CassandraStatement *cassandra_statement;
+    int size;
 
     GET_STATEMENT(self, cassandra_statement);
-    cassandra_statement->page_size = NUM2INT(page_size);
-    cass_statement_set_paging_size(cassandra_statement->statement, cassandra_statement->page_size);
+    size = NUM2INT(page_size);
+    if (size == 0) {
+        // The driver encodes 0 without reserving space for it, which corrupts the
+        // write timestamp that follows. Its documented value to disable paging is -1.
+        size = -1;
+    }
+    cassandra_statement->page_size = size;
+    cass_statement_set_paging_size(cassandra_statement->statement, size);
     return self;
 }
 

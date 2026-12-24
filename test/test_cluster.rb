@@ -12,6 +12,21 @@ class ClusterTest < Minitest::Test
     assert_raises(RuntimeError) { Ilios::Cassandra::Cluster.new.clone.port(9042) }
   end
 
+  def test_frozen_cluster
+    cluster = Ilios::Cassandra::Cluster.new
+    cluster.hosts([CASSANDRA_HOST])
+    cluster.freeze
+
+    (Ilios::Cassandra::Cluster.instance_methods(false) - [:connect]).each do |name|
+      args = Array.new(cluster.method(name).arity)
+
+      assert_raises(FrozenError, name.to_s) { cluster.public_send(name, *args) }
+    end
+    assert_raises(FrozenError) { cluster.__send__(:initialize) }
+
+    assert_kind_of(Ilios::Cassandra::Session, cluster.connect)
+  end
+
   def test_hosts
     cluster = Ilios::Cassandra::Cluster.new
 

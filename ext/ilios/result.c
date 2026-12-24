@@ -41,19 +41,18 @@ void result_await(CassandraResult *cassandra_result)
 static VALUE result_next_page(VALUE self)
 {
     CassandraResult *cassandra_result;
-    CassandraStatement *cassandra_statement;
     CassandraSession *cassandra_session;
     CassFuture *result_future;
     CassError error_code;
 
+    rb_check_frozen(self);
     GET_RESULT(self, cassandra_result);
 
     if (cass_result_has_more_pages(cassandra_result->result) == cass_false) {
         return Qnil;
     }
 
-    GET_STATEMENT(cassandra_result->statement_obj, cassandra_statement);
-    GET_SESSION(cassandra_statement->session_obj, cassandra_session);
+    GET_SESSION(cassandra_result->session_obj, cassandra_session);
 
     // Reuse this result's own executed statement: it is not shared with other
     // executions and its previous request has already completed, so setting
@@ -69,6 +68,12 @@ static VALUE result_next_page(VALUE self)
 
         cass_future_free(result_future);
         rb_exc_raise(error);
+    }
+
+    // Another thread can freeze and share the result while this one is waiting.
+    if (OBJ_FROZEN(self)) {
+        cass_future_free(result_future);
+        rb_error_frozen_object(self);
     }
 
     cass_result_free(cassandra_result->result);
@@ -326,7 +331,7 @@ static VALUE result_each(VALUE self)
 static void result_mark(void *ptr)
 {
     CassandraResult *cassandra_result = (CassandraResult *)ptr;
-    rb_gc_mark_movable(cassandra_result->statement_obj);
+    rb_gc_mark_movable(cassandra_result->session_obj);
 }
 
 static void result_destroy(void *ptr)
@@ -354,7 +359,7 @@ static void result_compact(void *ptr)
 {
     CassandraResult *cassandra_result = (CassandraResult *)ptr;
 
-    cassandra_result->statement_obj = rb_gc_location(cassandra_result->statement_obj);
+    cassandra_result->session_obj = rb_gc_location(cassandra_result->session_obj);
 }
 
 void Init_result(void)

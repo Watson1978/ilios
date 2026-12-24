@@ -1,17 +1,15 @@
 #include "ilios.h"
 
-static void session_mark(void *ptr);
 static void session_destroy(void *ptr);
 static size_t session_memsize(const void *ptr);
-static void session_compact(void *ptr);
 
 const rb_data_type_t cassandra_session_data_type = {
     "Ilios::Cassandra::Session",
     {
-        session_mark,
+        NULL,
         session_destroy,
         session_memsize,
-        session_compact,
+        NULL,
     },
     0, 0,
     RUBY_TYPED_FREE_IMMEDIATELY | RUBY_TYPED_WB_PROTECTED | RUBY_TYPED_FROZEN_SHAREABLE,
@@ -134,16 +132,10 @@ static VALUE session_execute(VALUE self, VALUE statement)
     cassandra_result_obj = CREATE_RESULT(cassandra_result);
     cassandra_result->executed_statement = executed_statement;
     cassandra_result->future = result_future;
-    cassandra_result->statement_obj = statement;
+    cassandra_result->session_obj = self;
 
     result_await(cassandra_result);
     return cassandra_result_obj;
-}
-
-static void session_mark(void *ptr)
-{
-    CassandraSession *cassandra_session = (CassandraSession *)ptr;
-    rb_gc_mark_movable(cassandra_session->cluster_obj);
 }
 
 static void session_destroy(void *ptr)
@@ -159,13 +151,6 @@ static void session_destroy(void *ptr)
 static size_t session_memsize(const void *ptr)
 {
     return sizeof(CassandraSession);
-}
-
-static void session_compact(void *ptr)
-{
-    CassandraSession *cassandra_session = (CassandraSession *)ptr;
-
-    cassandra_session->cluster_obj = rb_gc_location(cassandra_session->cluster_obj);
 }
 
 void Init_session(void)

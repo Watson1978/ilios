@@ -558,6 +558,7 @@ CassStatement *statement_build_for_execution(CassandraStatement *cassandra_state
 /**
  * Binds a specified column value to a query.
  * A hash object should be given with column name as key.
+ * If an error is raised, the previously bound values are kept as they were.
  *
  * @param hash [Hash] A hash object to bind.
  * @return [Cassandra::Statement] self.
@@ -582,13 +583,16 @@ static VALUE statement_bind(VALUE self, VALUE hash)
     } else {
         bound_values = rb_hash_dup(cassandra_statement->bound_values);
     }
-    RB_OBJ_WRITE(self, &cassandra_statement->bound_values, bound_values);
 
     ctx.prepared = cassandra_statement->prepared;
     ctx.statement = cassandra_statement->statement;
     ctx.bound_values = bound_values;
 
     rb_hash_foreach(hash, hash_cb, (VALUE)&ctx);
+
+    // Must come last: hash_cb raises on an invalid value, and a partially
+    // merged hash would mix old and new values in a later execution.
+    RB_OBJ_WRITE(self, &cassandra_statement->bound_values, bound_values);
     return self;
 }
 

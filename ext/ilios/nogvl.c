@@ -1,15 +1,5 @@
 #include "ilios.h"
 
-typedef struct {
-    CassSession* session;
-    const char *query;
-} nogvl_session_prepare_args;
-
-typedef struct {
-    CassSession* session;
-    CassStatement* statement;
-} nogvl_session_execute_args;
-
 static void *nogvl_future_wait_cb(void *ptr)
 {
     CassFuture *future = (CassFuture *)ptr;
@@ -22,34 +12,23 @@ void nogvl_future_wait(CassFuture *future)
     rb_thread_call_without_gvl(nogvl_future_wait_cb, future, RUBY_UBF_PROCESS, 0);
 }
 
-static void *nogvl_session_prepare_cb(void *ptr)
+static VALUE nogvl_future_wait_body(VALUE future)
 {
-    nogvl_session_prepare_args *args = (nogvl_session_prepare_args *)ptr;
-    CassFuture *prepare_future;
-
-    prepare_future = cass_session_prepare(args->session, args->query);
-    return (void *)prepare_future;
+    nogvl_future_wait((CassFuture *)future);
+    return Qnil;
 }
 
-CassFuture *nogvl_session_prepare(CassSession* session, VALUE query)
+// For a future that no Ruby object owns yet. The wait raises when the thread is
+// interrupted (Timeout, Thread#kill, ...), and nothing else would free the future.
+void nogvl_future_wait_or_free(CassFuture *future)
 {
-    nogvl_session_prepare_args args = { session, StringValueCStr(query) };
-    return (CassFuture *)rb_thread_call_without_gvl(nogvl_session_prepare_cb, &args, RUBY_UBF_PROCESS, 0);
-}
+    int state = 0;
 
-static void *nogvl_session_execute_cb(void *ptr)
-{
-    nogvl_session_execute_args *args = (nogvl_session_execute_args *)ptr;
-    CassFuture *result_future;
-
-    result_future = cass_session_execute(args->session, args->statement);
-    return (void *)result_future;
-}
-
-CassFuture *nogvl_session_execute(CassSession* session, CassStatement* statement)
-{
-    nogvl_session_execute_args args = { session, statement };
-    return (CassFuture *)rb_thread_call_without_gvl(nogvl_session_execute_cb, &args, RUBY_UBF_PROCESS, 0);
+    rb_protect(nogvl_future_wait_body, (VALUE)future, &state);
+    if (state) {
+        cass_future_free(future);
+        rb_jump_tag(state);
+    }
 }
 
 static void *nogvl_sem_wait_cb(void *ptr)

@@ -92,7 +92,7 @@ static VALUE cluster_connect(VALUE self)
     cassandra_session_obj = CREATE_SESSION(cassandra_session);
     cassandra_session->session = cass_session_new();
     connect_future = cass_session_connect_keyspace(cassandra_session->session, cassandra_cluster->cluster, keyspace);
-    nogvl_future_wait(connect_future);
+    nogvl_future_wait_or_free(connect_future);
 
     if (cass_future_error_code(connect_future) != CASS_OK) {
         VALUE error = ilios_future_error_new(eConnectError, "Unable to connect", connect_future);

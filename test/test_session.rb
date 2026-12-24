@@ -3,6 +3,9 @@
 require_relative 'helper'
 
 class SessionTest < Minitest::Test
+  class Interrupted < StandardError; end
+  private_constant :Interrupted
+
   def test_prepare
     # invalid query
     error = assert_raises(Ilios::Cassandra::ExecutionError) { Ilios::Cassandra.session.prepare('foo') }
@@ -118,5 +121,74 @@ class SessionTest < Minitest::Test
     prepare_future.await
 
     assert_equal(1, success_count)
+  end
+
+  # The Valgrind job reports a leak when an interrupted call does not free its request.
+  def test_interrupted_while_waiting
+    cluster = Ilios::Cassandra::Cluster.new
+    cluster.hosts([CASSANDRA_HOST])
+    session = cluster.connect
+    2.times { |i| session.execute(session.prepare("INSERT INTO ilios.test (id) VALUES (#{i});")) }
+    statement = session.prepare('SELECT * FROM ilios.test;')
+    statement.page_size = 1
+
+    assert_interrupted_while_waiting { -> { cluster.connect } }
+    assert_interrupted_while_waiting { -> { session.prepare('SELECT * FROM ilios.test;') } }
+    assert_interrupted_while_waiting { -> { session.execute(statement) } }
+    assert_interrupted_while_waiting do
+      results = session.execute(statement)
+      -> { results.next_page }
+    end
+  end
+
+  def test_interrupted_before_sending
+    session = Ilios::Cassandra.session
+    insert_statement = session.prepare('INSERT INTO ilios.test (id) VALUES (?);')
+    select_statement = session.prepare('SELECT id FROM ilios.test WHERE id = ?;')
+
+    %i[execute execute_async].each do |name|
+      id = SecureRandom.random_number(2**60) # Random.rand repeats the IDs of other test classes
+      insert_statement.bind({ id: id })
+
+      assert_raises(Interrupted) do
+        Thread.handle_interrupt(Interrupted => :on_blocking) do
+          Thread.current.raise(Interrupted)
+          session.public_send(name, insert_statement)
+        end
+      end
+
+      select_statement.bind({ id: id })
+
+      assert_empty(session.execute(select_statement).to_a, name.to_s)
+    end
+  end
+
+  private
+
+  # Yields to get the call to interrupt. The interrupt can arrive too late, so try again then.
+  def assert_interrupted_while_waiting
+    interrupted = 100.times.any? do
+      call = yield
+      target = Thread.current
+      queue = Queue.new
+      thread = Thread.new do
+        queue.pop
+        target.raise(Interrupted)
+      end
+      returned = false
+
+      begin
+        Thread.handle_interrupt(Interrupted => :on_blocking) do
+          queue << true
+          call.call
+          returned = true
+          thread.join
+        end
+      rescue Interrupted
+        !returned
+      end
+    end
+
+    assert(interrupted)
   end
 end

@@ -29,7 +29,8 @@ static VALUE session_prepare_async(VALUE self, VALUE query)
 
     GET_SESSION(self, cassandra_session);
 
-    prepare_future = nogvl_session_prepare(cassandra_session->session, query);
+    prepare_future = cass_session_prepare(cassandra_session->session, StringValueCStr(query));
+    RB_GC_GUARD(query);
     return future_create(prepare_future, self, Qnil, prepare_async);
 }
 
@@ -50,8 +51,9 @@ static VALUE session_prepare(VALUE self, VALUE query)
 
     GET_SESSION(self, cassandra_session);
 
-    prepare_future = nogvl_session_prepare(cassandra_session->session, query);
-    nogvl_future_wait(prepare_future);
+    prepare_future = cass_session_prepare(cassandra_session->session, StringValueCStr(query));
+    RB_GC_GUARD(query);
+    nogvl_future_wait_or_free(prepare_future);
 
     if (cass_future_error_code(prepare_future) != CASS_OK) {
         VALUE error = ilios_future_error_new(eExecutionError, "Unable to prepare query", prepare_future);
@@ -88,7 +90,6 @@ static VALUE session_execute_async(VALUE self, VALUE statement)
     CassandraStatement *cassandra_statement;
     CassandraFuture *cassandra_future;
     CassStatement *executed_statement;
-    CassFuture *result_future;
     VALUE future;
 
     GET_SESSION(self, cassandra_session);
@@ -97,12 +98,15 @@ static VALUE session_execute_async(VALUE self, VALUE statement)
     // Execute a dedicated statement so that later re-binds of `statement`
     // cannot race with the driver's asynchronous encoding (issue #12).
     executed_statement = statement_build_for_execution(cassandra_statement);
-    result_future = nogvl_session_execute(cassandra_session->session, executed_statement);
 
-    future = future_create(result_future, self, statement, execute_async);
+    future = future_create(NULL, self, statement, execute_async);
     GET_FUTURE(future, cassandra_future);
     // The future owns the executed statement and frees it on destroy.
     cassandra_future->executed_statement = executed_statement;
+
+    // Do not send a write if an interrupt is already pending.
+    rb_thread_check_ints();
+    cassandra_future->future = cass_session_execute(cassandra_session->session, executed_statement);
     return future;
 }
 
@@ -120,19 +124,20 @@ static VALUE session_execute(VALUE self, VALUE statement)
     CassandraStatement *cassandra_statement;
     CassandraResult *cassandra_result;
     CassStatement *executed_statement;
-    CassFuture *result_future;
     VALUE cassandra_result_obj;
 
     GET_SESSION(self, cassandra_session);
     GET_STATEMENT(statement, cassandra_statement);
 
     executed_statement = statement_build_for_execution(cassandra_statement);
-    result_future = nogvl_session_execute(cassandra_session->session, executed_statement);
 
     cassandra_result_obj = CREATE_RESULT(cassandra_result);
     cassandra_result->executed_statement = executed_statement;
-    cassandra_result->future = result_future;
     cassandra_result->session_obj = self;
+
+    // Do not send a write if an interrupt is already pending.
+    rb_thread_check_ints();
+    cassandra_result->future = cass_session_execute(cassandra_session->session, executed_statement);
 
     result_await(cassandra_result);
     return cassandra_result_obj;

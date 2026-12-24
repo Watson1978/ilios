@@ -292,6 +292,25 @@ class StatementTest < Minitest::Test
     assert_equal(5, results.to_a.size)
   end
 
+  def test_page_size_zero
+    session = Ilios::Cassandra.session
+    id = Random.rand(2**60)
+
+    @insert_statement.bind({ id: id, text: 'old' })
+    session.execute(@insert_statement)
+
+    # The driver corrupted the write timestamp, so Cassandra silently dropped the overwrite.
+    @insert_statement.page_size = 0
+    @insert_statement.bind({ text: 'new' })
+    session.execute(@insert_statement)
+
+    statement = session.prepare('SELECT text FROM ilios.test WHERE id = ?;')
+    statement.page_size = 0
+    statement.bind({ id: id })
+
+    assert_equal('new', session.execute(statement).first['text'])
+  end
+
   def test_idempotent
     assert_respond_to(@insert_statement, :idempotent=)
   end

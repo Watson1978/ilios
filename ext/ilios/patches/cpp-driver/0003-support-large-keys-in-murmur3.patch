@@ -1,0 +1,43 @@
+--- a/src/murmur3.cpp
++++ b/src/murmur3.cpp
+@@ -59,7 +59,7 @@
+ 
+ namespace datastax { namespace internal {
+ 
+-FORCE_INLINE int64_t getblock(const int64_t* p, int i) { return p[i]; }
++FORCE_INLINE int64_t getblock(const int64_t* p, size_t i) { return p[i]; }
+ 
+ // Finalization mix - force all bits of a hash block to avalanche
+ FORCE_INLINE int64_t fmix(int64_t k) {
+@@ -73,9 +73,9 @@
+   return k;
+ }
+ 
+-int64_t MurmurHash3_x64_128(const void* key, const int len, const uint32_t seed) {
++int64_t MurmurHash3_x64_128(const void* key, const size_t len, const uint32_t seed) {
+   const int8_t* data = (const int8_t*)key;
+-  const int nblocks = len / 16;
++  const size_t nblocks = len / 16;
+ 
+   int64_t h1 = seed;
+   int64_t h2 = seed;
+@@ -91,7 +91,7 @@
+   //----------
+   // body
+ 
+-  int i;
++  size_t i;
+   for (i = 0; i < nblocks; i++) {
+     int64_t k1 = getblock(blocks, i * 2 + 0);
+     int64_t k2 = getblock(blocks, i * 2 + 1);
+--- a/src/murmur3.hpp
++++ b/src/murmur3.hpp
+@@ -28,7 +28,7 @@
+ 
+ namespace datastax { namespace internal {
+ 
+-int64_t MurmurHash3_x64_128(const void* key, const int len, const uint32_t seed);
++int64_t MurmurHash3_x64_128(const void* key, const size_t len, const uint32_t seed);
+ 
+ }} // namespace datastax::internal
+ 

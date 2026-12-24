@@ -17,8 +17,85 @@ const rb_data_type_t cassandra_result_data_type = {
     RUBY_TYPED_FREE_IMMEDIATELY | RUBY_TYPED_WB_PROTECTED | RUBY_TYPED_FROZEN_SHAREABLE,
 };
 
-void result_await(CassandraResult *cassandra_result)
+typedef struct {
+    const CassResult *result;
+    // The number of running Result#each calls. Atomic, because Ractors can read
+    // a shared result at the same time.
+    rb_atomic_t readers;
+} result_page;
+
+static void result_page_release(result_page *page)
 {
+    if (page->result) {
+        cass_result_free(page->result);
+        page->result = NULL;
+    }
+}
+
+static void result_page_destroy(void *ptr)
+{
+    result_page_release((result_page *)ptr);
+    xfree(ptr);
+}
+
+static size_t result_page_memsize(const void *ptr)
+{
+    return sizeof(result_page);
+}
+
+static const rb_data_type_t result_page_data_type = {
+    "Ilios::Cassandra::Result/page",
+    {
+        NULL,
+        result_page_destroy,
+        result_page_memsize,
+    },
+    0, 0,
+    RUBY_TYPED_FREE_IMMEDIATELY | RUBY_TYPED_WB_PROTECTED | RUBY_TYPED_FROZEN_SHAREABLE,
+};
+
+static result_page *result_page_get(VALUE page_obj)
+{
+    result_page *page;
+
+    TypedData_Get_Struct(page_obj, result_page, &result_page_data_type, page);
+    return page;
+}
+
+/*
+ * Makes the response of a resolved future the current page.
+ */
+void result_set_page(VALUE self, CassFuture *future)
+{
+    CassandraResult *cassandra_result;
+    result_page *page;
+    VALUE page_obj;
+
+    GET_RESULT(self, cassandra_result);
+
+    // Class 0 hides the page from ObjectSpace. Ractor.make_shareable cannot call
+    // #freeze on a hidden object, so freeze it here.
+    page_obj = TypedData_Make_Struct(0, result_page, &result_page_data_type, page);
+    page->result = cass_future_get_result(future);
+    OBJ_FREEZE(page_obj);
+
+    if (cassandra_result->page_obj) {
+        result_page *old_page = result_page_get(cassandra_result->page_obj);
+
+        // Do not wait for the GC to free a page. If the page is still being read,
+        // the GC frees it once Result#each no longer refers to it.
+        if (RUBY_ATOMIC_LOAD(old_page->readers) == 0) {
+            result_page_release(old_page);
+        }
+    }
+    RB_OBJ_WRITE(self, &cassandra_result->page_obj, page_obj);
+}
+
+void result_await(VALUE self)
+{
+    CassandraResult *cassandra_result;
+
+    GET_RESULT(self, cassandra_result);
     nogvl_future_wait(cassandra_result->future);
 
     if (cass_future_error_code(cassandra_result->future) != CASS_OK) {
@@ -27,47 +104,27 @@ void result_await(CassandraResult *cassandra_result)
         rb_exc_raise(error);
     }
 
-    if (cassandra_result->result == NULL) {
-        cassandra_result->result = cass_future_get_result(cassandra_result->future);
-    }
+    result_set_page(self, cassandra_result->future);
 }
 
-/**
- * Loads next page synchronously
- *
- * @return [Cassandra::Result, nil] returns self or +nil+ if last page.
- * @raise [Cassandra::ExecutionError] If the query is invalid or there is something wrong with the session.
- */
-static VALUE result_next_page(VALUE self)
+static VALUE result_next_page_body(VALUE self)
 {
     CassandraResult *cassandra_result;
     CassandraSession *cassandra_session;
     CassFuture *result_future;
-    CassError error_code;
 
-    // Handle pending interrupts first. One that is raised right after sending
-    // would leave the executed statement in use by the driver.
-    rb_thread_check_ints();
-
-    rb_check_frozen(self);
     GET_RESULT(self, cassandra_result);
-
-    if (cass_result_has_more_pages(cassandra_result->result) == cass_false) {
-        return Qnil;
-    }
-
     GET_SESSION(cassandra_result->session_obj, cassandra_session);
 
     // Reuse this result's own executed statement: it is not shared with other
     // executions and its previous request has already completed, so setting
     // the paging state cannot race with the driver's IO thread.
-    cass_statement_set_paging_state(cassandra_result->executed_statement, cassandra_result->result);
+    cass_statement_set_paging_state(cassandra_result->executed_statement, result_page_get(cassandra_result->page_obj)->result);
 
     result_future = cass_session_execute(cassandra_session->session, cassandra_result->executed_statement);
     nogvl_future_wait_or_free(result_future);
 
-    error_code = cass_future_error_code(result_future);
-    if (error_code != CASS_OK) {
+    if (cass_future_error_code(result_future) != CASS_OK) {
         VALUE error = ilios_future_error_new(eExecutionError, "Unable to wait executing", result_future);
 
         cass_future_free(result_future);
@@ -80,14 +137,52 @@ static VALUE result_next_page(VALUE self)
         rb_error_frozen_object(self);
     }
 
-    cass_result_free(cassandra_result->result);
     if (cassandra_result->future) {
         cass_future_free(cassandra_result->future);
     }
-    cassandra_result->result = cass_future_get_result(result_future);
     cassandra_result->future = result_future;
+    result_set_page(self, result_future);
 
     return self;
+}
+
+static VALUE result_next_page_ensure(VALUE self)
+{
+    CassandraResult *cassandra_result;
+
+    GET_RESULT(self, cassandra_result);
+    cassandra_result->loading = false;
+    return Qnil;
+}
+
+/**
+ * Loads next page synchronously.
+ * An {#each} call that is still running keeps reading the page it started with.
+ *
+ * @return [Cassandra::Result, nil] returns self or +nil+ if last page.
+ * @raise [Cassandra::ExecutionError] If the query is invalid or there is something wrong with the session.
+ * @raise [Cassandra::ExecutionError] If another thread is loading the next page of this result.
+ */
+static VALUE result_next_page(VALUE self)
+{
+    CassandraResult *cassandra_result;
+
+    // Handle pending interrupts first. One that is raised right after sending
+    // would leave the executed statement in use by the driver.
+    rb_thread_check_ints();
+
+    rb_check_frozen(self);
+    GET_RESULT(self, cassandra_result);
+
+    if (cassandra_result->loading) {
+        rb_raise(eExecutionError, "Another thread is loading the next page");
+    }
+    if (cass_result_has_more_pages(result_page_get(cassandra_result->page_obj)->result) == cass_false) {
+        return Qnil;
+    }
+
+    cassandra_result->loading = true;
+    return rb_ensure(result_next_page_body, self, result_next_page_ensure, self);
 }
 
 // No CassFuture is involved here: this fires while decoding an already
@@ -286,26 +381,28 @@ static VALUE result_convert_row(const CassResult *result, const CassRow *row, si
 }
 
 struct result_each_arg {
-    CassandraResult *cassandra_result;
+    result_page *page;
     CassIterator *iterator;
 };
 
 static VALUE result_each_body(VALUE a)
 {
     struct result_each_arg *args = (struct result_each_arg *)a;
-    size_t column_count = cass_result_column_count(args->cassandra_result->result);
+    size_t column_count = cass_result_column_count(args->page->result);
 
     while (cass_iterator_next(args->iterator)) {
         const CassRow *row = cass_iterator_get_row(args->iterator);
-        rb_yield(result_convert_row(args->cassandra_result->result, row, column_count));
+        rb_yield(result_convert_row(args->page->result, row, column_count));
     }
     return Qnil;
 }
 
 static VALUE result_each_ensure(VALUE a)
 {
-    CassIterator *iterator = (CassIterator *)a;
-    cass_iterator_free(iterator);
+    struct result_each_arg *args = (struct result_each_arg *)a;
+
+    cass_iterator_free(args->iterator);
+    RUBY_ATOMIC_DEC(args->page->readers);
     return Qnil;
 }
 
@@ -317,17 +414,19 @@ static VALUE result_each_ensure(VALUE a)
 static VALUE result_each(VALUE self)
 {
     CassandraResult *cassandra_result;
-    CassIterator *iterator;
     struct result_each_arg args;
+    VALUE page_obj;
 
     RETURN_ENUMERATOR(self, 0, 0);
 
     GET_RESULT(self, cassandra_result);
 
-    iterator = cass_iterator_from_result(cassandra_result->result);
-    args.cassandra_result = cassandra_result;
-    args.iterator = iterator;
-    rb_ensure(result_each_body, (VALUE)&args, result_each_ensure, (VALUE)iterator);
+    page_obj = cassandra_result->page_obj;
+    args.page = result_page_get(page_obj);
+    args.iterator = cass_iterator_from_result(args.page->result);
+    RUBY_ATOMIC_INC(args.page->readers);
+    rb_ensure(result_each_body, (VALUE)&args, result_each_ensure, (VALUE)&args);
+    RB_GC_GUARD(page_obj);
 
     return self;
 }
@@ -335,6 +434,7 @@ static VALUE result_each(VALUE self)
 static void result_mark(void *ptr)
 {
     CassandraResult *cassandra_result = (CassandraResult *)ptr;
+    rb_gc_mark_movable(cassandra_result->page_obj);
     rb_gc_mark_movable(cassandra_result->session_obj);
 }
 
@@ -342,9 +442,6 @@ static void result_destroy(void *ptr)
 {
     CassandraResult *cassandra_result = (CassandraResult *)ptr;
 
-    if (cassandra_result->result) {
-        cass_result_free(cassandra_result->result);
-    }
     if (cassandra_result->future) {
         cass_future_free(cassandra_result->future);
     }
@@ -363,6 +460,7 @@ static void result_compact(void *ptr)
 {
     CassandraResult *cassandra_result = (CassandraResult *)ptr;
 
+    cassandra_result->page_obj = rb_gc_location(cassandra_result->page_obj);
     cassandra_result->session_obj = rb_gc_location(cassandra_result->session_obj);
 }
 

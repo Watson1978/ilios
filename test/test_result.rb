@@ -109,6 +109,51 @@ class ResultTest < Minitest::Test
     assert_nil(results.next_page) # no more pages
   end
 
+  def test_next_page_inside_each
+    statement = prepare_paging_statement
+    pages = read_pages(statement)
+
+    result = Ilios::Cassandra.session.execute(statement)
+    rows =
+      result.map do |row|
+        result.next_page
+        row
+      end
+
+    assert_equal(pages.first, rows)
+    assert_equal(pages.last, result.to_a)
+  end
+
+  def test_next_page_while_enumerator_is_running
+    statement = prepare_paging_statement
+    pages = read_pages(statement)
+
+    result = Ilios::Cassandra.session.execute(statement)
+    enumerator = result.each
+    rows = [enumerator.next]
+    3.times { result.next_page }
+    GC.start
+    rows << enumerator.next while rows.size < pages.first.size
+
+    assert_equal(pages.first, rows)
+    assert_equal(pages[3], result.to_a)
+  end
+
+  def test_next_page_from_multiple_threads
+    statement = prepare_paging_statement
+    pages = read_pages(statement)
+
+    20.times do
+      result = Ilios::Cassandra.session.execute(statement)
+      threads = Array.new(4) { Thread.new { try_next_page(result) } }
+      loaded, errors = threads.map(&:value).partition { |outcome| outcome == :loaded }
+
+      refute_empty(loaded)
+      assert_equal(pages[loaded.size], result.to_a)
+      assert_empty(errors.uniq - ['Another thread is loading the next page'])
+    end
+  end
+
   def test_next_page_frozen_result
     2.times do
       @insert_statement.bind({ id: Random.rand(2**60) })
@@ -258,5 +303,34 @@ class ResultTest < Minitest::Test
     assert_nil(row['list'])
     assert_nil(row['set'])
     assert_nil(row['map'])
+  end
+
+  private
+
+  def prepare_paging_statement
+    session = Ilios::Cassandra.session
+    session.execute(session.prepare('CREATE TABLE IF NOT EXISTS ilios.paging_in_use (id bigint PRIMARY KEY, text text)'))
+
+    insert_statement = session.prepare('INSERT INTO ilios.paging_in_use (id, text) VALUES (?, ?)')
+    50.times do |i|
+      insert_statement.bind({ id: i, text: "text #{i} " * 20 })
+      session.execute(insert_statement)
+    end
+
+    session.prepare('SELECT * FROM ilios.paging_in_use').tap { |statement| statement.page_size = 10 }
+  end
+
+  def try_next_page(result)
+    result.next_page
+    :loaded
+  rescue Ilios::Cassandra::ExecutionError => e
+    e.message
+  end
+
+  def read_pages(statement)
+    result = Ilios::Cassandra.session.execute(statement)
+    pages = [result.to_a]
+    pages << result.to_a while result.next_page
+    pages
   end
 end

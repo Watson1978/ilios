@@ -87,6 +87,34 @@ class StatementTest < Minitest::Test
     assert_equal(1, results.first['int'])
   end
 
+  def test_frozen_statement
+    id = Random.rand(2**60)
+    @insert_statement.bind({ id: id, text: 'old' })
+    @insert_statement.freeze
+
+    assert_raises(FrozenError) { @insert_statement.bind({ text: 'new' }) }
+    assert_raises(FrozenError) { @insert_statement.page_size = 1 }
+    assert_raises(FrozenError) { @insert_statement.idempotent = true }
+
+    Ilios::Cassandra.session.execute(@insert_statement)
+    statement = Ilios::Cassandra.session.prepare('SELECT text FROM ilios.test WHERE id = ?;')
+    statement.bind({ id: id })
+
+    assert_equal('old', Ilios::Cassandra.session.execute(statement).first['text'])
+  end
+
+  def test_bind_frozen_while_converting_values
+    statement = @insert_statement
+    statement.bind({ text: 'old' })
+    value = Object.new
+    value.define_singleton_method(:to_str) do
+      statement.freeze
+      'new'
+    end
+
+    assert_raises(FrozenError) { statement.bind({ text: value }) }
+  end
+
   def test_bind_tinyint
     # invalid value
     assert_raises(RangeError) { @insert_statement.bind(tinyint: -2**7 - 1) }

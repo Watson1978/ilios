@@ -572,6 +572,7 @@ static VALUE statement_bind(VALUE self, VALUE hash)
     statement_bind_context ctx;
     VALUE bound_values;
 
+    rb_check_frozen(self);
     Check_Type(hash, T_HASH);
     TypedData_Get_Struct(self, CassandraStatement, &cassandra_statement_data_type, cassandra_statement);
 
@@ -590,6 +591,8 @@ static VALUE statement_bind(VALUE self, VALUE hash)
 
     rb_hash_foreach(hash, hash_cb, (VALUE)&ctx);
 
+    // Converting the values can run Ruby code that freezes the statement.
+    rb_check_frozen(self);
     // Must come last: hash_cb raises on an invalid value, and a partially
     // merged hash would mix old and new values in a later execution.
     RB_OBJ_WRITE(self, &cassandra_statement->bound_values, bound_values);
@@ -608,6 +611,7 @@ static VALUE statement_page_size(VALUE self, VALUE page_size)
     CassandraStatement *cassandra_statement;
     int size;
 
+    rb_check_frozen(self);
     GET_STATEMENT(self, cassandra_statement);
     size = NUM2INT(page_size);
     if (size == 0) {
@@ -632,6 +636,7 @@ static VALUE statement_idempotent(VALUE self, VALUE idempotent)
 {
     CassandraStatement *cassandra_statement;
 
+    rb_check_frozen(self);
     GET_STATEMENT(self, cassandra_statement);
     cassandra_statement->idempotent = RTEST(idempotent) ? idempotency_true : idempotency_false;
     cass_statement_set_is_idempotent(cassandra_statement->statement, cassandra_statement->idempotent == idempotency_true ? cass_true : cass_false);

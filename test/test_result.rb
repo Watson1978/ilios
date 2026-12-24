@@ -109,6 +109,39 @@ class ResultTest < Minitest::Test
     assert_nil(results.next_page) # no more pages
   end
 
+  def test_next_page_frozen_result
+    2.times do
+      @insert_statement.bind({ id: Random.rand(2**60) })
+      Ilios::Cassandra.session.execute(@insert_statement)
+    end
+
+    statement = Ilios::Cassandra.session.prepare('SELECT * FROM ilios.test;')
+    statement.page_size = 1
+    results = Ilios::Cassandra.session.execute(statement)
+    rows = results.to_a
+    results.freeze
+
+    assert_raises(FrozenError) { results.next_page }
+    assert_equal(rows, results.to_a)
+  end
+
+  def test_shareable_result_keeps_others_modifiable
+    cluster = Ilios::Cassandra::Cluster.new
+    cluster.hosts([CASSANDRA_HOST])
+    session = cluster.connect
+    statement = session.prepare('SELECT * FROM ilios.test WHERE id = ?;')
+    statement.bind({ id: 1 })
+
+    results = [session.execute(statement)]
+    session.execute_async(statement).on_success { |result| results << result }.await
+
+    results.each { |result| Ractor.make_shareable(result) }
+
+    assert_equal(2, results.size)
+    refute_predicate(statement, :frozen?)
+    refute_predicate(cluster, :frozen?)
+  end
+
   def test_next_page_failure
     # setup
     statement = Ilios::Cassandra.session.prepare(<<~CQL)

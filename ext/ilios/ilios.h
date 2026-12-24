@@ -50,7 +50,6 @@ typedef struct
 typedef struct
 {
     CassSession* session;
-    VALUE cluster_obj;
 } CassandraSession;
 
 typedef struct
@@ -73,9 +72,10 @@ typedef struct
     const CassResult *result;
     CassFuture *future;
     // The CassStatement this result was executed with (owned, freed on destroy).
-    // Not to be confused with statement_obj, the Ruby Statement object.
     CassStatement *executed_statement;
-    VALUE statement_obj;
+    // Do not refer to the Statement here: Ractor.make_shareable(result) freezes
+    // everything it can reach, and the statement could not be bound again.
+    VALUE session_obj;
 } CassandraResult;
 
 typedef struct

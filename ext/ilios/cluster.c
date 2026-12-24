@@ -62,6 +62,7 @@ static VALUE cluster_initialize(VALUE self)
 {
     CassandraCluster *cassandra_cluster;
 
+    rb_check_frozen(self);
     GET_UNINITIALIZED_CLUSTER(self, cassandra_cluster);
     cassandra_cluster->cluster = cass_cluster_new();
 
@@ -89,7 +90,6 @@ static VALUE cluster_connect(VALUE self)
     }
 
     cassandra_session_obj = CREATE_SESSION(cassandra_session);
-    cassandra_session->cluster_obj = self;
     cassandra_session->session = cass_session_new();
     connect_future = cass_session_connect_keyspace(cassandra_session->session, cassandra_cluster->cluster, keyspace);
     nogvl_future_wait(connect_future);
@@ -116,6 +116,7 @@ static VALUE cluster_hosts(VALUE self, VALUE hosts)
     CassandraCluster *cassandra_cluster;
     long length;
 
+    rb_check_frozen(self);
     GET_CLUSTER(self, cassandra_cluster);
 
     Check_Type(hosts, T_ARRAY);
@@ -144,6 +145,7 @@ static VALUE cluster_port(VALUE self, VALUE port)
 {
     CassandraCluster *cassandra_cluster;
 
+    rb_check_frozen(self);
     GET_CLUSTER(self, cassandra_cluster);
     cluster_check_error(cass_cluster_set_port(cassandra_cluster->cluster, NUM2INT(port)), "port");
 
@@ -160,6 +162,7 @@ static VALUE cluster_keyspace(VALUE self, VALUE keyspace)
 {
     CassandraCluster *cassandra_cluster;
 
+    rb_check_frozen(self);
     StringValue(keyspace);
 
     GET_CLUSTER(self, cassandra_cluster);
@@ -186,8 +189,10 @@ static VALUE cluster_keyspace(VALUE self, VALUE keyspace)
 static VALUE cluster_protocol_version(VALUE self, VALUE version)
 {
     CassandraCluster *cassandra_cluster;
-    int v = NUM2INT(version);
+    int v;
 
+    rb_check_frozen(self);
+    v = NUM2INT(version);
     if (v < 0) {
         rb_raise(rb_eRangeError, "Invalid protocol_version: %d", v);
     }
@@ -210,6 +215,7 @@ static VALUE cluster_connect_timeout(VALUE self, VALUE timeout_ms)
 {
     CassandraCluster *cassandra_cluster;
 
+    rb_check_frozen(self);
     GET_CLUSTER(self, cassandra_cluster);
     cass_cluster_set_connect_timeout(cassandra_cluster->cluster, cluster_value_to_uint(timeout_ms, "connect_timeout"));
 
@@ -228,6 +234,7 @@ static VALUE cluster_request_timeout(VALUE self, VALUE timeout_ms)
 {
     CassandraCluster *cassandra_cluster;
 
+    rb_check_frozen(self);
     GET_CLUSTER(self, cassandra_cluster);
     cass_cluster_set_request_timeout(cassandra_cluster->cluster, cluster_value_to_uint(timeout_ms, "request_timeout"));
 
@@ -246,6 +253,7 @@ static VALUE cluster_resolve_timeout(VALUE self, VALUE timeout_ms)
 {
     CassandraCluster *cassandra_cluster;
 
+    rb_check_frozen(self);
     GET_CLUSTER(self, cassandra_cluster);
     cass_cluster_set_resolve_timeout(cassandra_cluster->cluster, cluster_value_to_uint(timeout_ms, "resolve_timeout"));
 
@@ -262,9 +270,12 @@ static VALUE cluster_resolve_timeout(VALUE self, VALUE timeout_ms)
 static VALUE cluster_constant_speculative_execution_policy(VALUE self, VALUE constant_delay_ms, VALUE max_speculative_executions)
 {
     CassandraCluster *cassandra_cluster;
-    long delay = NUM2LONG(constant_delay_ms);
-    int max_executions = NUM2INT(max_speculative_executions);
+    long delay;
+    int max_executions;
 
+    rb_check_frozen(self);
+    delay = NUM2LONG(constant_delay_ms);
+    max_executions = NUM2INT(max_speculative_executions);
     if (delay < 0 || max_executions < 0) {
         rb_raise(rb_eArgError, "Bad parameters.");
     }
@@ -286,6 +297,7 @@ static VALUE cluster_credentials(VALUE self, VALUE username, VALUE password)
 {
     CassandraCluster *cassandra_cluster;
 
+    rb_check_frozen(self);
     GET_CLUSTER(self, cassandra_cluster);
     // The driver copies both strings into its own memory
     // (cluster_config.cpp: cass_cluster_set_credentials_n), so the Ruby
@@ -362,8 +374,10 @@ static CassConsistency cluster_value_to_consistency(VALUE value, const char *nam
 static VALUE cluster_consistency(VALUE self, VALUE consistency)
 {
     CassandraCluster *cassandra_cluster;
-    CassConsistency consistency_value = cluster_value_to_consistency(consistency, "consistency");
+    CassConsistency consistency_value;
 
+    rb_check_frozen(self);
+    consistency_value = cluster_value_to_consistency(consistency, "consistency");
     GET_CLUSTER(self, cassandra_cluster);
     cass_cluster_set_consistency(cassandra_cluster->cluster, consistency_value);
 
@@ -385,8 +399,10 @@ static VALUE cluster_consistency(VALUE self, VALUE consistency)
 static VALUE cluster_serial_consistency(VALUE self, VALUE consistency)
 {
     CassandraCluster *cassandra_cluster;
-    CassConsistency consistency_value = cluster_value_to_consistency(consistency, "serial_consistency");
+    CassConsistency consistency_value;
 
+    rb_check_frozen(self);
+    consistency_value = cluster_value_to_consistency(consistency, "serial_consistency");
     // Cassandra only accepts SERIAL/LOCAL_SERIAL as a serial consistency
     // level (used for lightweight transactions); any other value passes
     // the generic range check above but is later rejected by the server
@@ -414,6 +430,7 @@ static VALUE cluster_num_threads_io(VALUE self, VALUE num_threads)
 {
     CassandraCluster *cassandra_cluster;
 
+    rb_check_frozen(self);
     GET_CLUSTER(self, cassandra_cluster);
     cluster_check_error(cass_cluster_set_num_threads_io(cassandra_cluster->cluster, cluster_value_to_uint(num_threads, "num_threads_io")), "num_threads_io");
 
@@ -433,6 +450,7 @@ static VALUE cluster_queue_size_io(VALUE self, VALUE queue_size)
 {
     CassandraCluster *cassandra_cluster;
 
+    rb_check_frozen(self);
     GET_CLUSTER(self, cassandra_cluster);
     cluster_check_error(cass_cluster_set_queue_size_io(cassandra_cluster->cluster, cluster_value_to_uint(queue_size, "queue_size_io")), "queue_size_io");
 
@@ -452,6 +470,7 @@ static VALUE cluster_core_connections_per_host(VALUE self, VALUE num_connections
 {
     CassandraCluster *cassandra_cluster;
 
+    rb_check_frozen(self);
     GET_CLUSTER(self, cassandra_cluster);
     cluster_check_error(cass_cluster_set_core_connections_per_host(cassandra_cluster->cluster, cluster_value_to_uint(num_connections, "core_connections_per_host")), "core_connections_per_host");
 
@@ -471,6 +490,7 @@ static VALUE cluster_constant_reconnect(VALUE self, VALUE delay_ms)
 {
     CassandraCluster *cassandra_cluster;
 
+    rb_check_frozen(self);
     GET_CLUSTER(self, cassandra_cluster);
     cass_cluster_set_constant_reconnect(cassandra_cluster->cluster, cluster_value_to_uint64(delay_ms, "constant_reconnect"));
 
@@ -495,6 +515,7 @@ static VALUE cluster_exponential_reconnect(VALUE self, VALUE base_delay_ms, VALU
 {
     CassandraCluster *cassandra_cluster;
 
+    rb_check_frozen(self);
     GET_CLUSTER(self, cassandra_cluster);
     cluster_check_error(cass_cluster_set_exponential_reconnect(cassandra_cluster->cluster, cluster_value_to_uint64(base_delay_ms, "exponential_reconnect base_delay_ms"), cluster_value_to_uint64(max_delay_ms, "exponential_reconnect max_delay_ms")), "exponential_reconnect");
 
@@ -512,6 +533,7 @@ static VALUE cluster_tcp_nodelay(VALUE self, VALUE enabled)
 {
     CassandraCluster *cassandra_cluster;
 
+    rb_check_frozen(self);
     GET_CLUSTER(self, cassandra_cluster);
     cass_cluster_set_tcp_nodelay(cassandra_cluster->cluster, RTEST(enabled) ? cass_true : cass_false);
 
@@ -531,6 +553,7 @@ static VALUE cluster_tcp_keepalive(VALUE self, VALUE enabled, VALUE delay_secs)
 {
     CassandraCluster *cassandra_cluster;
 
+    rb_check_frozen(self);
     GET_CLUSTER(self, cassandra_cluster);
     cass_cluster_set_tcp_keepalive(cassandra_cluster->cluster, RTEST(enabled) ? cass_true : cass_false, cluster_value_to_uint(delay_secs, "tcp_keepalive delay_secs"));
 
@@ -551,6 +574,7 @@ static VALUE cluster_connection_heartbeat_interval(VALUE self, VALUE interval_se
 {
     CassandraCluster *cassandra_cluster;
 
+    rb_check_frozen(self);
     GET_CLUSTER(self, cassandra_cluster);
     cass_cluster_set_connection_heartbeat_interval(cassandra_cluster->cluster, cluster_value_to_uint(interval_secs, "connection_heartbeat_interval"));
 
@@ -570,6 +594,7 @@ static VALUE cluster_connection_idle_timeout(VALUE self, VALUE timeout_secs)
 {
     CassandraCluster *cassandra_cluster;
 
+    rb_check_frozen(self);
     GET_CLUSTER(self, cassandra_cluster);
     cass_cluster_set_connection_idle_timeout(cassandra_cluster->cluster, cluster_value_to_uint(timeout_secs, "connection_idle_timeout"));
 
@@ -586,6 +611,7 @@ static VALUE cluster_load_balance_round_robin(VALUE self)
 {
     CassandraCluster *cassandra_cluster;
 
+    rb_check_frozen(self);
     GET_CLUSTER(self, cassandra_cluster);
     cass_cluster_set_load_balance_round_robin(cassandra_cluster->cluster);
 
@@ -605,6 +631,7 @@ static VALUE cluster_load_balance_dc_aware(VALUE self, VALUE local_dc)
 {
     CassandraCluster *cassandra_cluster;
 
+    rb_check_frozen(self);
     GET_CLUSTER(self, cassandra_cluster);
     // The 3rd and 4th parameters (used_hosts_per_remote_dc and
     // allow_remote_dcs_for_local_cl) are deprecated in driver 2.16, so they
@@ -625,6 +652,7 @@ static VALUE cluster_token_aware_routing(VALUE self, VALUE enabled)
 {
     CassandraCluster *cassandra_cluster;
 
+    rb_check_frozen(self);
     GET_CLUSTER(self, cassandra_cluster);
     cass_cluster_set_token_aware_routing(cassandra_cluster->cluster, RTEST(enabled) ? cass_true : cass_false);
 
@@ -642,6 +670,7 @@ static VALUE cluster_latency_aware_routing(VALUE self, VALUE enabled)
 {
     CassandraCluster *cassandra_cluster;
 
+    rb_check_frozen(self);
     GET_CLUSTER(self, cassandra_cluster);
     cass_cluster_set_latency_aware_routing(cassandra_cluster->cluster, RTEST(enabled) ? cass_true : cass_false);
 
@@ -661,6 +690,7 @@ static VALUE cluster_use_schema(VALUE self, VALUE enabled)
 {
     CassandraCluster *cassandra_cluster;
 
+    rb_check_frozen(self);
     GET_CLUSTER(self, cassandra_cluster);
     cass_cluster_set_use_schema(cassandra_cluster->cluster, RTEST(enabled) ? cass_true : cass_false);
 

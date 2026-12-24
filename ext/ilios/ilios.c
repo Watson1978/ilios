@@ -22,7 +22,11 @@ VALUE id_new;
 VALUE id_push;
 VALUE id_pop;
 VALUE id_alive;
+VALUE id_status;
+VALUE id_abort_on_exception;
 VALUE id_report_on_exception;
+VALUE id_set_report_on_exception;
+VALUE id_full_message;
 VALUE id_code;
 VALUE sym_unsupported_column_type;
 
@@ -147,7 +151,11 @@ void Init_ilios(void)
     id_push = rb_intern("push");
     id_pop = rb_intern("pop");
     id_alive = rb_intern("alive?");
-    id_report_on_exception = rb_intern("report_on_exception=");
+    id_status = rb_intern("status");
+    id_abort_on_exception = rb_intern("abort_on_exception");
+    id_report_on_exception = rb_intern("report_on_exception");
+    id_set_report_on_exception = rb_intern("report_on_exception=");
+    id_full_message = rb_intern("full_message");
     id_code = rb_intern("@code");
     sym_unsupported_column_type = ID2SYM(rb_intern("unsupported_column_type"));
 

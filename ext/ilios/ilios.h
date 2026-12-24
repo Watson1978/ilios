@@ -85,6 +85,9 @@ typedef struct
     // freed on destroy unless handed over to the result). Not to be confused
     // with statement_obj, the Ruby Statement object.
     CassStatement *executed_statement;
+    // Fetched once prepare_async has succeeded, and handed over to the statement
+    // that on_success yields. Freed by future_destroy otherwise.
+    const CassPrepared *prepared;
     future_kind kind;
 
     VALUE session_obj;
@@ -153,6 +156,7 @@ extern void result_await(CassandraResult *cassandra_result);
 // Builds an exception of `exception_class` carrying `message` and `@code`
 // (readable via #code) set to the CassError value.
 extern VALUE ilios_error_new(VALUE exception_class, VALUE message, CassError error_code);
+extern VALUE ilios_no_prepared_error_new(void);
 
 // Builds an exception of `exception_class` from `future`'s error: the
 // driver's server-reported message (falling back to the generic

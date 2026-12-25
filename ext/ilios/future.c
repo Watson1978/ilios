@@ -190,7 +190,6 @@ static VALUE future_result_yielder_synchronize(VALUE future)
             }
         }
     }
-    cassandra_future->already_waited = true;
     return Qnil;
 }
 
@@ -209,7 +208,7 @@ static VALUE future_result_yielder_ensure(VALUE future)
     CassandraFuture *cassandra_future;
 
     GET_FUTURE(future, cassandra_future);
-    uv_sem_post(&cassandra_future->sem);
+    nogvl_event_set(&cassandra_future->finished);
     return Qnil;
 }
 
@@ -312,8 +311,7 @@ VALUE future_create(CassFuture *future, VALUE session, VALUE statement, future_k
     cassandra_future->session_obj = session;
     cassandra_future->statement_obj = statement;
     cassandra_future->proc_mutex = rb_mutex_new();
-    uv_sem_init(&cassandra_future->sem, 0);
-    cassandra_future->already_waited = false;
+    nogvl_event_init(&cassandra_future->finished);
     cassandra_future->yielded = false;
     cassandra_future->queued = false;
 
@@ -335,10 +333,10 @@ static VALUE future_on_success_synchronize(VALUE future)
     RB_OBJ_WRITE(future, &cassandra_future->on_success_block, rb_block_proc());
 
     if (cass_future_ready(cassandra_future->future)) {
-        // The pool thread posts the semaphore itself once it has yielded;
-        // posting here too would let #await return before that happens.
+        // The pool thread sets the event itself once it has yielded;
+        // setting it here too would let #await return before that happens.
         if (!cassandra_future->queued) {
-            uv_sem_post(&cassandra_future->sem);
+            nogvl_event_set(&cassandra_future->finished);
         }
         if (!cassandra_future->yielded &&
             future_succeeded(cassandra_future)) {
@@ -398,7 +396,7 @@ static VALUE future_on_failure_synchronize(VALUE future)
 
     if (cass_future_ready(cassandra_future->future)) {
         if (!cassandra_future->queued) {
-            uv_sem_post(&cassandra_future->sem);
+            nogvl_event_set(&cassandra_future->finished);
         }
         if (!cassandra_future->yielded &&
             !future_succeeded(cassandra_future)) {
@@ -453,17 +451,14 @@ static VALUE future_await(VALUE self)
 
     GET_FUTURE(self, cassandra_future);
 
+    // Raises ThreadError if a callback of this future calls #await. It would
+    // wait for itself forever.
     rb_mutex_lock(cassandra_future->proc_mutex);
-    if (cassandra_future->already_waited) {
-        rb_mutex_unlock(cassandra_future->proc_mutex);
-        return self;
-    }
-    cassandra_future->already_waited = true;
     rb_mutex_unlock(cassandra_future->proc_mutex);
 
     nogvl_future_wait(cassandra_future->future);
     if (cassandra_future->on_success_block || cassandra_future->on_failure_block) {
-        nogvl_sem_wait(&cassandra_future->sem);
+        nogvl_event_wait(&cassandra_future->finished);
     }
     return self;
 }
@@ -493,7 +488,7 @@ static void future_destroy(void *ptr)
     if (cassandra_future->prepared) {
         cass_prepared_free(cassandra_future->prepared);
     }
-    uv_sem_destroy(&cassandra_future->sem);
+    nogvl_event_destroy(&cassandra_future->finished);
     xfree(cassandra_future);
 }
 

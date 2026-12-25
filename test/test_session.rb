@@ -1,6 +1,9 @@
 # frozen_string_literal: true
 
 require_relative 'helper'
+require_relative 'stalling_proxy'
+require 'English'
+require 'timeout'
 
 class SessionTest < Minitest::Test
   class Interrupted < StandardError; end
@@ -141,6 +144,103 @@ class SessionTest < Minitest::Test
     end
   end
 
+  def test_interrupts_while_server_does_not_respond
+    StallingProxy.open do |proxy|
+      cluster = proxy.cluster
+      session = cluster.connect
+      statement = session.prepare('SELECT * FROM system_schema.columns;')
+      statement.page_size = 10
+      results = session.execute(statement)
+      second_page = session.execute(statement).next_page.to_a
+      proxy.stall
+
+      [
+        -> { cluster.connect },
+        -> { session.prepare('SELECT * FROM system_schema.tables;') },
+        -> { session.execute(statement) },
+        -> { results.next_page },
+        -> { session.execute_async(statement).await }
+      ].each do |call|
+        assert_stops_waiting(Interrupted) { call_with_pending_interrupt(&call) }
+        assert_stops_waiting(Timeout::Error) { Timeout.timeout(0.2) { call.call } }
+      end
+
+      proxy.resume
+      sleep(0.5)
+
+      # The response has arrived, but the page must not change if next_page raises.
+      assert_raises(Interrupted) { call_with_pending_interrupt { results.next_page } }
+      assert_equal(second_page, results.next_page.to_a)
+    end
+  end
+
+  def test_next_page_after_interrupted_request_failed
+    StallingProxy.open do |proxy|
+      session = proxy.cluster.request_timeout(1000).connect
+      statement = session.prepare('SELECT * FROM system_schema.columns;')
+      statement.page_size = 10
+      results = session.execute(statement)
+      second_page = session.execute(statement).next_page.to_a
+
+      proxy.stall
+      assert_raises(Timeout::Error) { Timeout.timeout(0.1) { results.next_page } }
+      sleep(1.5)
+      proxy.resume
+
+      assert_equal(second_page, results.next_page.to_a)
+    end
+  end
+
+  # Unsent writes would be lost if the exit did not wait. at_exit handlers can
+  # run before that, and the GC must not wait in them.
+  def test_exit_waits_for_unanswered_requests
+    StallingProxy.open do |proxy|
+      load_paths = $LOAD_PATH.map { |path| "-I#{path}" }
+      IO.popen([RbConfig.ruby, *load_paths, '-e', <<~RUBY, proxy.port.to_s], 'r+') do |io|
+        $stdout.sync = true
+
+        at_exit do
+          cluster = Ilios::Cassandra::Cluster.new
+          cluster.hosts(['127.0.0.1'])
+          cluster.port(Integer(ARGV[0]))
+          sessions = Array.new(3) { cluster.connect }
+          statements = sessions.map { |session| session.prepare('SELECT * FROM system.local;') }
+          $stdout.puts('ready')
+          $stdin.gets
+          sessions.zip(statements) { |session, statement| session.execute_async(statement) }
+          sessions = statements = nil
+          GC.start
+          $stdout.puts('GC finished')
+        end
+
+        require 'ilios'
+      RUBY
+        assert_equal("ready\n", io.gets)
+
+        proxy.stall
+        io.puts
+
+        assert(io.wait_readable(10))
+        assert_equal("GC finished\n", io.gets)
+        assert_nil(io.wait_readable(1))
+
+        proxy.resume
+
+        assert_nil(io.gets)
+      end
+
+      assert_predicate($CHILD_STATUS, :success?)
+    end
+  end
+
+  def test_gc_does_not_wait_for_unanswered_requests
+    StallingProxy.open do |proxy|
+      discard_sessions_with_unanswered_requests(proxy)
+
+      assert_operator(elapsed_time { GC.start }, :<, 10)
+    end
+  end
+
   def test_interrupted_before_sending
     session = Ilios::Cassandra.session
     insert_statement = session.prepare('INSERT INTO ilios.test (id) VALUES (?);')
@@ -151,10 +251,7 @@ class SessionTest < Minitest::Test
       insert_statement.bind({ id: id })
 
       assert_raises(Interrupted) do
-        Thread.handle_interrupt(Interrupted => :on_blocking) do
-          Thread.current.raise(Interrupted)
-          session.public_send(name, insert_statement)
-        end
+        call_with_pending_interrupt { session.public_send(name, insert_statement) }
       end
 
       select_statement.bind({ id: id })
@@ -164,6 +261,32 @@ class SessionTest < Minitest::Test
   end
 
   private
+
+  def elapsed_time
+    started_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    yield
+    Process.clock_gettime(Process::CLOCK_MONOTONIC) - started_at
+  end
+
+  def discard_sessions_with_unanswered_requests(proxy)
+    sessions = Array.new(5) { proxy.cluster.connect }
+    statements = sessions.map { |session| session.prepare('SELECT * FROM system.local;') }
+    proxy.stall
+    sessions.zip(statements) { |session, statement| session.execute_async(statement) }
+  end
+
+  def assert_stops_waiting(error, &)
+    elapsed = elapsed_time { assert_raises(error, &) }
+
+    assert_operator(elapsed, :<, 10)
+  end
+
+  def call_with_pending_interrupt
+    Thread.handle_interrupt(Interrupted => :on_blocking) do
+      Thread.current.raise(Interrupted)
+      yield
+    end
+  end
 
   # Yields to get the call to interrupt. The interrupt can arrive too late, so try again then.
   def assert_interrupted_while_waiting

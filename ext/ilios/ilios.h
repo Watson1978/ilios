@@ -43,6 +43,15 @@ typedef enum {
   idempotency_true
 } statement_idempotency;
 
+// Threads can wait for this without the GVL.
+typedef struct
+{
+    uv_mutex_t mutex;
+    uv_cond_t cond;
+    unsigned int fork_count;
+    rb_atomic_t is_set;
+} nogvl_event;
+
 typedef struct
 {
     CassCluster* cluster;
@@ -51,6 +60,7 @@ typedef struct
 typedef struct
 {
     CassSession* session;
+    unsigned int fork_count;
 } CassandraSession;
 
 typedef struct
@@ -74,6 +84,9 @@ typedef struct
     // Result#each can still be reading a page after Result#next_page replaced it.
     VALUE page_obj;
     CassFuture *future;
+    // The request of a Result#next_page call that was interrupted while waiting
+    // (owned, freed on destroy). The next call waits for it again.
+    CassFuture *next_page_future;
     // The CassStatement this result was executed with (owned, freed on destroy).
     CassStatement *executed_statement;
     // Do not refer to the Statement here: Ractor.make_shareable(result) freezes
@@ -101,10 +114,10 @@ typedef struct
     VALUE on_failure_block;
     VALUE proc_mutex;
 
-    uv_sem_t sem;
-    bool already_waited;
+    // Set once the callbacks have run, or when there is nothing to run.
+    nogvl_event finished;
     bool yielded;
-    // Handed to the thread pool, which posts the semaphore once it is done.
+    // Handed to the thread pool, which sets the event once it is done.
     bool queued;
 } CassandraFuture;
 
@@ -124,6 +137,10 @@ extern VALUE cFuture;
 extern VALUE eConnectError;
 extern VALUE eExecutionError;
 extern VALUE eStatementError;
+
+// Changes in a forked process. The threads of the driver do not exist there, so
+// objects of the parent process, which have saved the old value, never finish.
+extern unsigned int ilios_fork_count;
 
 extern VALUE cSizedQueue;
 extern VALUE cSet;
@@ -150,8 +167,13 @@ extern void Init_future(void);
 
 extern VALUE future_create(CassFuture *future, VALUE session, VALUE statement, future_kind kind);
 extern void nogvl_future_wait(CassFuture *future);
-extern void nogvl_future_wait_or_free(CassFuture *future);
-extern void nogvl_sem_wait(uv_sem_t *sem);
+extern int nogvl_future_wait_protect(CassFuture *future);
+extern void nogvl_event_init(nogvl_event *event);
+extern void nogvl_event_destroy(nogvl_event *event);
+extern void nogvl_event_set(nogvl_event *event);
+extern void nogvl_event_wait(nogvl_event *event);
+extern VALUE session_create(CassSession *session);
+extern void session_free_later(CassSession *session, CassFuture *future);
 
 extern void statement_default_config(CassandraStatement *cassandra_statement);
 extern CassStatement *statement_build_for_execution(CassandraStatement *cassandra_statement);

@@ -139,12 +139,12 @@ static void future_result_success_yield(CassandraFuture *cassandra_future)
                     VALUE cassandra_result_obj;
 
                     cassandra_result_obj = CREATE_RESULT(cassandra_result);
-                    cassandra_result->result = cass_future_get_result(cassandra_future->future);
                     cassandra_result->session_obj = cassandra_future->session_obj;
                     // Hand over the executed CassStatement so Result#next_page
                     // can reuse it and it gets freed exactly once.
                     cassandra_result->executed_statement = cassandra_future->executed_statement;
                     cassandra_future->executed_statement = NULL;
+                    result_set_page(cassandra_result_obj, cassandra_future->future);
 
                     obj = cassandra_result_obj;
                 }

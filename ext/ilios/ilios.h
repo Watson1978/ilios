@@ -8,6 +8,7 @@
 #include "ruby.h"
 #include "ruby/thread.h"
 #include "ruby/encoding.h"
+#include "ruby/atomic.h"
 
 #define DEFAULT_PAGE_SIZE 10000
 
@@ -69,13 +70,17 @@ typedef struct
 
 typedef struct
 {
-    const CassResult *result;
+    // Owns the CassResult of the current page. It is a separate object because
+    // Result#each can still be reading a page after Result#next_page replaced it.
+    VALUE page_obj;
     CassFuture *future;
     // The CassStatement this result was executed with (owned, freed on destroy).
     CassStatement *executed_statement;
     // Do not refer to the Statement here: Ractor.make_shareable(result) freezes
     // everything it can reach, and the statement could not be bound again.
     VALUE session_obj;
+    // Result#next_page is waiting for a response and uses executed_statement.
+    bool loading;
 } CassandraResult;
 
 typedef struct
@@ -150,7 +155,8 @@ extern void nogvl_sem_wait(uv_sem_t *sem);
 
 extern void statement_default_config(CassandraStatement *cassandra_statement);
 extern CassStatement *statement_build_for_execution(CassandraStatement *cassandra_statement);
-extern void result_await(CassandraResult *cassandra_result);
+extern void result_await(VALUE self);
+extern void result_set_page(VALUE self, CassFuture *future);
 
 // Builds an exception of `exception_class` carrying `message` and `@code`
 // (readable via #code) set to the CassError value.

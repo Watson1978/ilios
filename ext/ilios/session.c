@@ -139,7 +139,7 @@ static VALUE session_execute(VALUE self, VALUE statement)
     rb_thread_check_ints();
     cassandra_result->future = cass_session_execute(cassandra_session->session, executed_statement);
 
-    result_await(cassandra_result);
+    result_await(cassandra_result_obj);
     return cassandra_result_obj;
 }
 

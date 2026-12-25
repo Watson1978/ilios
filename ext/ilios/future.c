@@ -9,8 +9,17 @@ typedef struct
     VALUE queue;
 } future_thread_pool;
 
-static future_thread_pool thread_pool_prepare;
-static future_thread_pool thread_pool_execute;
+// Each Ractor has its own pools. Ractors cannot share a SizedQueue safely, and a
+// callback has to run in the Ractor that registered it.
+typedef struct
+{
+    rb_atomic_t id;
+    future_thread_pool prepare;
+    future_thread_pool execute;
+} future_thread_pools;
+
+static rb_ractor_local_key_t thread_pools_key;
+static rb_atomic_t last_thread_pools_id;
 
 static VALUE future_result_yielder_thread(void *arg);
 static void future_mark(void *ptr);
@@ -30,17 +39,51 @@ const rb_data_type_t cassandra_future_data_type = {
     RUBY_TYPED_FREE_IMMEDIATELY | RUBY_TYPED_WB_PROTECTED | RUBY_TYPED_FROZEN_SHAREABLE,
 };
 
-static void future_thread_pool_init(future_thread_pool *pool)
+static void future_thread_pool_mark(future_thread_pool *pool)
 {
-    pool->queue = rb_funcall(cSizedQueue, id_new, 1, INT2NUM(QUEUE_MAX));
-    rb_gc_register_mark_object(pool->queue);
-
-    // Register each slot once. The slots stay zero (Qfalse) until a thread is
-    // assigned; re-registering on every thread (re)creation would leak entries
-    // in the global address list.
+    rb_gc_mark(pool->queue);
     for (int i = 0; i < THREAD_MAX; i++) {
-        rb_gc_register_address(&pool->thread[i]);
+        rb_gc_mark(pool->thread[i]);
     }
+}
+
+static void future_thread_pools_mark(void *ptr)
+{
+    future_thread_pools *pools = (future_thread_pools *)ptr;
+
+    future_thread_pool_mark(&pools->prepare);
+    future_thread_pool_mark(&pools->execute);
+}
+
+static const struct rb_ractor_local_storage_type future_thread_pools_type = {
+    future_thread_pools_mark,
+    ruby_xfree,
+};
+
+static VALUE future_queue_new(void)
+{
+    return rb_funcall(cSizedQueue, id_new, 1, INT2NUM(QUEUE_MAX));
+}
+
+static future_thread_pools *future_thread_pools_get(void)
+{
+    future_thread_pools *pools = rb_ractor_local_storage_ptr(thread_pools_key);
+
+    if (pools == NULL) {
+        VALUE prepare_queue = future_queue_new();
+        VALUE execute_queue = future_queue_new();
+
+        // Another thread can have stored the pools while the queues were created.
+        pools = rb_ractor_local_storage_ptr(thread_pools_key);
+        if (pools == NULL) {
+            pools = ZALLOC(future_thread_pools);
+            pools->id = RUBY_ATOMIC_FETCH_ADD(last_thread_pools_id, 1) + 1;
+            rb_ractor_local_storage_ptr_set(thread_pools_key, pools);
+            pools->prepare.queue = prepare_queue;
+            pools->execute.queue = execute_queue;
+        }
+    }
+    return pools;
 }
 
 static void future_thread_pool_prepare_thread(future_thread_pool *pool)
@@ -60,24 +103,65 @@ static void future_thread_pool_prepare_thread(future_thread_pool *pool)
     }
 }
 
-static inline future_thread_pool *future_thread_pool_get(CassandraFuture *cassandra_future)
+static inline future_thread_pool *future_thread_pool_get(future_thread_pools *pools, CassandraFuture *cassandra_future)
 {
     future_thread_pool *pool = NULL;
 
     switch (cassandra_future->kind) {
     case prepare_async:
-        pool = &thread_pool_prepare;
+        pool = &pools->prepare;
         break;
     case execute_async:
-        pool = &thread_pool_execute;
+        pool = &pools->execute;
         break;
     }
     return pool;
 }
 
-static inline void future_queue_push(future_thread_pool *pool, VALUE future)
+#if RUBY_API_VERSION_MAJOR < 4
+// Ruby 3.4 crashes if a thread waits for a SizedQueue in a non-main Ractor and
+// continues on another native thread. Ruby 4.0 does not have this bug.
+static void future_lock_native_thread(void)
 {
-    rb_funcall(pool->queue, id_push, 1, future);
+    static _Thread_local bool locked = false;
+
+    if (!locked) {
+        rb_thread_lock_native_thread();
+        locked = true;
+    }
+}
+
+static void future_sized_queue_push(VALUE queue, VALUE future)
+{
+    VALUE options = rb_hash_new();
+    VALUE args[] = { future, options };
+
+    // Lock the native thread only if this has to wait. If the main thread of a
+    // Ractor is locked, Ruby 3.4 leaves a native thread behind.
+    rb_hash_aset(options, sym_timeout, INT2FIX(0));
+    if (NIL_P(rb_funcallv_kw(queue, id_push, 2, args, RB_PASS_KEYWORDS))) {
+        future_lock_native_thread();
+        rb_funcall(queue, id_push, 1, future);
+    }
+}
+#else
+static void future_lock_native_thread(void)
+{
+}
+
+static void future_sized_queue_push(VALUE queue, VALUE future)
+{
+    rb_funcall(queue, id_push, 1, future);
+}
+#endif
+
+static inline void future_queue_push(CassandraFuture *cassandra_future, VALUE future)
+{
+    future_thread_pools *pools = future_thread_pools_get();
+    future_thread_pool *pool = future_thread_pool_get(pools, cassandra_future);
+
+    cassandra_future->pools_id = pools->id;
+    future_sized_queue_push(pool->queue, future);
     future_thread_pool_prepare_thread(pool);
 }
 
@@ -287,6 +371,7 @@ static VALUE future_result_yielder_thread(void *arg)
 {
     future_thread_pool *pool = (future_thread_pool *)arg;
 
+    future_lock_native_thread();
     while (1) {
         VALUE future = future_queue_pop(pool);
         // Dead threads are only replaced on the next push, so keep this one alive
@@ -313,9 +398,20 @@ VALUE future_create(CassFuture *future, VALUE session, VALUE statement, future_k
     cassandra_future->proc_mutex = rb_mutex_new();
     nogvl_event_init(&cassandra_future->finished);
     cassandra_future->yielded = false;
-    cassandra_future->queued = false;
+    cassandra_future->pools_id = 0;
 
     return cassandra_future_obj;
+}
+
+static bool future_queued_in_other_ractor(CassandraFuture *cassandra_future)
+{
+    future_thread_pools *pools;
+
+    if (cassandra_future->pools_id == 0) {
+        return false;
+    }
+    pools = rb_ractor_local_storage_ptr(thread_pools_key);
+    return pools == NULL || pools->id != cassandra_future->pools_id;
 }
 
 static VALUE future_on_success_synchronize(VALUE future)
@@ -335,20 +431,18 @@ static VALUE future_on_success_synchronize(VALUE future)
     if (cass_future_ready(cassandra_future->future)) {
         // The pool thread sets the event itself once it has yielded;
         // setting it here too would let #await return before that happens.
-        if (!cassandra_future->queued) {
+        if (cassandra_future->pools_id == 0) {
             nogvl_event_set(&cassandra_future->finished);
         }
         if (!cassandra_future->yielded &&
             future_succeeded(cassandra_future)) {
-            cassandra_future->yielded = true;
-            future_result_success_yield(cassandra_future);
+            rb_ensure(future_result_yielder_synchronize, future, future_result_yielder_ensure, future);
         }
         return future;
     }
 
     if (wakeup_thread) {
-        cassandra_future->queued = true;
-        future_queue_push(future_thread_pool_get(cassandra_future), future);
+        future_queue_push(cassandra_future, future);
     }
 
     return future;
@@ -361,7 +455,8 @@ static VALUE future_on_success_synchronize(VALUE future)
  *   Yields +Cassandra::Statement+ object when future was created by +Cassandra::Session#prepare_async+.
  *   Yields +Cassandra::Result+ object when future was created by +Cassandra::Session#execute_async+.
  * @return [Cassandra::Future] self.
- * @raise [Cassandra::ExecutionError] If this method will be called twice.
+ * @raise [Cassandra::ExecutionError] If this method will be called twice, or
+ *   if another Ractor has registered a callback that waits for the response.
  * @raise [ArgumentError] If no block was given.
  */
 static VALUE future_on_success(VALUE self)
@@ -375,6 +470,9 @@ static VALUE future_on_success(VALUE self)
     }
     if (!rb_block_given_p()) {
         rb_raise(rb_eArgError, "no block given");
+    }
+    if (future_queued_in_other_ractor(cassandra_future)) {
+        rb_raise(eExecutionError, "Unable to add a callback because another Ractor has registered one");
     }
 
     return rb_mutex_synchronize(cassandra_future->proc_mutex, future_on_success_synchronize, self);
@@ -395,20 +493,18 @@ static VALUE future_on_failure_synchronize(VALUE future)
     RB_OBJ_WRITE(future, &cassandra_future->on_failure_block, rb_block_proc());
 
     if (cass_future_ready(cassandra_future->future)) {
-        if (!cassandra_future->queued) {
+        if (cassandra_future->pools_id == 0) {
             nogvl_event_set(&cassandra_future->finished);
         }
         if (!cassandra_future->yielded &&
             !future_succeeded(cassandra_future)) {
-            cassandra_future->yielded = true;
-            future_result_failure_yield(cassandra_future);
+            rb_ensure(future_result_yielder_synchronize, future, future_result_yielder_ensure, future);
         }
         return future;
     }
 
     if (wakeup_thread) {
-        cassandra_future->queued = true;
-        future_queue_push(future_thread_pool_get(cassandra_future), future);
+        future_queue_push(cassandra_future, future);
     }
 
     return future;
@@ -421,7 +517,8 @@ static VALUE future_on_failure_synchronize(VALUE future)
  *   yielded when the block accepts an argument; a zero-arity block is still
  *   called with no arguments.
  * @return [Cassandra::Future] self.
- * @raise [Cassandra::ExecutionError] If this method will be called twice.
+ * @raise [Cassandra::ExecutionError] If this method will be called twice, or
+ *   if another Ractor has registered a callback that waits for the response.
  * @raise [ArgumentError] If no block was given.
  */
 static VALUE future_on_failure(VALUE self)
@@ -436,20 +533,43 @@ static VALUE future_on_failure(VALUE self)
     if (!rb_block_given_p()) {
         rb_raise(rb_eArgError, "no block given");
     }
+    if (future_queued_in_other_ractor(cassandra_future)) {
+        rb_raise(eExecutionError, "Unable to add a callback because another Ractor has registered one");
+    }
 
     return rb_mutex_synchronize(cassandra_future->proc_mutex, future_on_failure_synchronize, self);
+}
+
+// A future can only leave its Ractor when the Ractor ends and returns it. The
+// pool threads end too, so a callback that has not started is never called.
+// This does not lock proc_mutex because a Mutex is not safe across Ractors.
+static void future_await_after_ractor_ended(CassandraFuture *cassandra_future)
+{
+    nogvl_future_wait(cassandra_future->future);
+    if (cassandra_future->yielded) {
+        nogvl_event_wait(&cassandra_future->finished);
+    } else if (future_succeeded(cassandra_future) ? cassandra_future->on_success_block : cassandra_future->on_failure_block) {
+        rb_raise(eExecutionError, "Unable to run the callback because the Ractor that registered it has ended");
+    }
 }
 
 /**
  * Wait to complete a future's statement.
  *
  * @return [Cassandra::Future] self.
+ * @raise [Cassandra::ExecutionError] If the Ractor that registered the
+ *   callback has ended before it was called.
  */
 static VALUE future_await(VALUE self)
 {
     CassandraFuture *cassandra_future;
 
     GET_FUTURE(self, cassandra_future);
+
+    if (future_queued_in_other_ractor(cassandra_future)) {
+        future_await_after_ractor_ended(cassandra_future);
+        return self;
+    }
 
     // Raises ThreadError if a callback of this future calls #await. It would
     // wait for itself forever.
@@ -516,6 +636,5 @@ void Init_future(void)
     rb_define_method(cFuture, "on_failure", future_on_failure, 0);
     rb_define_method(cFuture, "await", future_await, 0);
 
-    future_thread_pool_init(&thread_pool_prepare);
-    future_thread_pool_init(&thread_pool_execute);
+    thread_pools_key = rb_ractor_local_storage_ptr_newkey(&future_thread_pools_type);
 }

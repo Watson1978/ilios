@@ -1,0 +1,10 @@
+{
+   Ruby frees a Ractor that is left at exit after it freed the main thread
+   Memcheck:Addr8
+   ...
+   fun:update_global_event_hooks*
+   ...
+   fun:ractor_free
+   ...
+   fun:ruby_vm_destruct
+}

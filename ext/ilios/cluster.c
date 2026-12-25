@@ -78,31 +78,39 @@ static VALUE cluster_initialize(VALUE self)
  */
 static VALUE cluster_connect(VALUE self)
 {
-    CassandraSession *cassandra_session;
     CassandraCluster *cassandra_cluster;
+    CassSession *session;
     CassFuture* connect_future;
-    VALUE cassandra_session_obj;
     const char *keyspace = "";
+    unsigned int fork_count = ilios_fork_count;
+    int state;
 
     GET_CLUSTER(self, cassandra_cluster);
     if (cassandra_cluster->keyspace) {
         keyspace = StringValueCStr(cassandra_cluster->keyspace);
     }
 
-    cassandra_session_obj = CREATE_SESSION(cassandra_session);
-    cassandra_session->session = cass_session_new();
-    connect_future = cass_session_connect_keyspace(cassandra_session->session, cassandra_cluster->cluster, keyspace);
-    nogvl_future_wait_or_free(connect_future);
+    session = cass_session_new();
+    connect_future = cass_session_connect_keyspace(session, cassandra_cluster->cluster, keyspace);
+    state = nogvl_future_wait_protect(connect_future);
+    if (state) {
+        // A signal handler may have forked. Leave the session to the parent process.
+        if (fork_count == ilios_fork_count) {
+            session_free_later(session, connect_future);
+        }
+        rb_jump_tag(state);
+    }
 
     if (cass_future_error_code(connect_future) != CASS_OK) {
         VALUE error = ilios_future_error_new(eConnectError, "Unable to connect", connect_future);
 
         cass_future_free(connect_future);
+        cass_session_free(session);
         rb_exc_raise(error);
     }
     cass_future_free(connect_future);
 
-    return cassandra_session_obj;
+    return session_create(session);
 }
 
 /**

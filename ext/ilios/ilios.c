@@ -1,6 +1,7 @@
 #include "ilios.h"
 
 #include <string.h>
+#include <pthread.h>
 
 VALUE mIlios;
 VALUE mCassandra;
@@ -12,6 +13,8 @@ VALUE cFuture;
 VALUE eConnectError;
 VALUE eExecutionError;
 VALUE eStatementError;
+
+unsigned int ilios_fork_count;
 
 VALUE cSizedQueue;
 VALUE cSet;
@@ -127,9 +130,15 @@ VALUE ilios_future_error_new(VALUE exception_class, const char *prefix, CassFutu
     return ilios_error_new(exception_class, full_message, error_code);
 }
 
+static void count_fork_in_child(void)
+{
+    ilios_fork_count++;
+}
+
 void Init_ilios(void)
 {
     rb_ext_ractor_safe(true);
+    pthread_atfork(NULL, NULL, count_fork_in_child);
 
     mIlios = rb_define_module("Ilios");
     mCassandra = rb_define_module_under(mIlios, "Cassandra");

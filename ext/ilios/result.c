@@ -116,13 +116,29 @@ static VALUE result_next_page_body(VALUE self)
     GET_RESULT(self, cassandra_result);
     GET_SESSION(cassandra_result->session_obj, cassandra_session);
 
-    // Reuse this result's own executed statement: it is not shared with other
-    // executions and its previous request has already completed, so setting
-    // the paging state cannot race with the driver's IO thread.
-    cass_statement_set_paging_state(cassandra_result->executed_statement, result_page_get(cassandra_result->page_obj)->result);
+    // An interrupted request can fail later. Send it again instead of reporting
+    // that failure now.
+    if (cassandra_result->next_page_future &&
+        cass_future_ready(cassandra_result->next_page_future) &&
+        cass_future_error_code(cassandra_result->next_page_future) != CASS_OK) {
+        cass_future_free(cassandra_result->next_page_future);
+        cassandra_result->next_page_future = NULL;
+    }
 
-    result_future = cass_session_execute(cassandra_session->session, cassandra_result->executed_statement);
-    nogvl_future_wait_or_free(result_future);
+    if (!cassandra_result->next_page_future) {
+        // Reuse this result's own executed statement: it is not shared with other
+        // executions and its previous request has already completed, so setting
+        // the paging state cannot race with the driver's IO thread.
+        cass_statement_set_paging_state(cassandra_result->executed_statement, result_page_get(cassandra_result->page_obj)->result);
+
+        // Do not send a request if an interrupt is already pending.
+        rb_thread_check_ints();
+        cassandra_result->next_page_future = cass_session_execute(cassandra_session->session, cassandra_result->executed_statement);
+    }
+    nogvl_future_wait(cassandra_result->next_page_future);
+
+    result_future = cassandra_result->next_page_future;
+    cassandra_result->next_page_future = NULL;
 
     if (cass_future_error_code(result_future) != CASS_OK) {
         VALUE error = ilios_future_error_new(eExecutionError, "Unable to wait executing", result_future);
@@ -158,6 +174,7 @@ static VALUE result_next_page_ensure(VALUE self)
 /**
  * Loads next page synchronously.
  * An {#each} call that is still running keeps reading the page it started with.
+ * If an interrupt such as +Timeout+ stops this method, call it again to get the same page.
  *
  * @return [Cassandra::Result, nil] returns self or +nil+ if last page.
  * @raise [Cassandra::ExecutionError] If the query is invalid or there is something wrong with the session.
@@ -166,10 +183,6 @@ static VALUE result_next_page_ensure(VALUE self)
 static VALUE result_next_page(VALUE self)
 {
     CassandraResult *cassandra_result;
-
-    // Handle pending interrupts first. One that is raised right after sending
-    // would leave the executed statement in use by the driver.
-    rb_thread_check_ints();
 
     rb_check_frozen(self);
     GET_RESULT(self, cassandra_result);
@@ -444,6 +457,9 @@ static void result_destroy(void *ptr)
 
     if (cassandra_result->future) {
         cass_future_free(cassandra_result->future);
+    }
+    if (cassandra_result->next_page_future) {
+        cass_future_free(cassandra_result->next_page_future);
     }
     if (cassandra_result->executed_statement) {
         cass_statement_free(cassandra_result->executed_statement);

@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative 'helper'
+require_relative 'stalling_proxy'
 require 'timeout'
 
 class FutureTest < Minitest::Test
@@ -69,6 +70,59 @@ class FutureTest < Minitest::Test
       assert_kind_of(String, row['uuid'])
       assert_equal(uuids[row['id']], row['uuid'])
     end
+  end
+
+  def test_await_again_after_timeout
+    StallingProxy.open do |proxy|
+      session = proxy.cluster.connect
+      statement = session.prepare('SELECT * FROM system.local;')
+      proxy.stall
+      events = Queue.new
+      future = session.execute_async(statement)
+      future_with_callback = session.execute_async(statement)
+      future_with_callback.on_success do
+        sleep(0.1)
+        events << :callback
+      end
+
+      [future, future_with_callback].each do |f|
+        assert_raises(Timeout::Error) { Timeout.timeout(0.2) { f.await } }
+      end
+
+      threads = { future => :awaited, future_with_callback => :awaited_callback }.flat_map do |f, event|
+        Array.new(2) do
+          Thread.new do
+            f.await
+            events << event
+          end
+        end
+      end
+      sleep(0.2)
+
+      assert_empty(events)
+
+      proxy.resume
+      threads.each(&:join)
+
+      events = Array.new(events.size) { events.pop }
+
+      assert_equal({ awaited: 2, callback: 1, awaited_callback: 2 }, events.tally)
+      assert_equal(%i[callback awaited_callback awaited_callback], events - [:awaited])
+    end
+  end
+
+  def test_await_in_own_callback
+    statement = Ilios::Cassandra.session.prepare('SELECT * FROM ilios.test;')
+    future = Ilios::Cassandra.session.execute_async(statement)
+    errors = Queue.new
+    future.on_success do
+      future.await
+    rescue ThreadError => e
+      errors << e
+    end
+    future.await
+
+    assert_equal(1, errors.size)
   end
 
   def test_on_success

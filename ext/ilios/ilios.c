@@ -31,6 +31,7 @@ VALUE id_report_on_exception;
 VALUE id_set_report_on_exception;
 VALUE id_full_message;
 VALUE id_code;
+VALUE sym_timeout;
 VALUE sym_unsupported_column_type;
 
 #if defined(HAVE_MALLOC_USABLE_SIZE)
@@ -157,6 +158,7 @@ void Init_ilios(void)
     rb_define_attr(eStatementError, "code", 1, 0);
 
     cSizedQueue = rb_const_get(rb_cThread, rb_intern("SizedQueue"));
+    rb_gc_register_mark_object(cSizedQueue);
     rb_require("set");
     cSet = rb_const_get(rb_cObject, rb_intern("Set"));
     rb_gc_register_mark_object(cSet);
@@ -173,6 +175,7 @@ void Init_ilios(void)
     id_set_report_on_exception = rb_intern("report_on_exception=");
     id_full_message = rb_intern("full_message");
     id_code = rb_intern("@code");
+    sym_timeout = ID2SYM(rb_intern("timeout"));
     sym_unsupported_column_type = ID2SYM(rb_intern("unsupported_column_type"));
 
     rb_define_module_function(mCassandra, "log_level", cassandra_set_log_level, 1);

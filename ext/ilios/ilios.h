@@ -9,6 +9,8 @@
 #include "ruby/thread.h"
 #include "ruby/encoding.h"
 #include "ruby/atomic.h"
+#include "ruby/ractor.h"
+#include "ruby/version.h"
 
 #define DEFAULT_PAGE_SIZE 10000
 
@@ -117,8 +119,9 @@ typedef struct
     // Set once the callbacks have run, or when there is nothing to run.
     nogvl_event finished;
     bool yielded;
-    // Handed to the thread pool, which sets the event once it is done.
-    bool queued;
+    // The future_thread_pools that this was handed to, or 0. The pool sets the
+    // event once it is done.
+    rb_atomic_t pools_id;
 } CassandraFuture;
 
 extern const rb_data_type_t cassandra_cluster_data_type;
@@ -157,6 +160,7 @@ extern VALUE id_report_on_exception;
 extern VALUE id_set_report_on_exception;
 extern VALUE id_full_message;
 extern VALUE id_code;
+extern VALUE sym_timeout;
 extern VALUE sym_unsupported_column_type;
 
 extern void Init_cluster(void);

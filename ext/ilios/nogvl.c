@@ -106,6 +106,11 @@ void nogvl_event_set(nogvl_event *event)
     uv_mutex_unlock(&event->mutex);
 }
 
+void nogvl_event_reset(nogvl_event *event)
+{
+    RUBY_ATOMIC_SET(event->is_set, 0);
+}
+
 struct event_wait_arg {
     nogvl_event *event;
     bool interrupted;

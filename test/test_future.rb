@@ -125,6 +125,139 @@ class FutureTest < Minitest::Test
     assert_equal(1, errors.size)
   end
 
+  def test_await_while_other_thread_runs_callback
+    StallingProxy.open do |proxy|
+      session = proxy.cluster.connect
+      statement = session.prepare('SELECT * FROM system.local;')
+      proxy.stall
+      events = Queue.new
+      entered = Queue.new
+      started = Queue.new
+      # Keep the main thread in #await until the callback has started.
+      handler = trap(:USR1) do
+        entered << true
+        started.pop
+      end
+      future = session.execute_async(statement)
+      thread = Thread.new do
+        Thread.pass until Thread.main.stop?
+        Process.kill(:USR1, Process.pid)
+        entered.pop
+        proxy.resume
+        # The callback runs in this thread once the response has arrived.
+        future.await
+        future.on_failure {}
+        future.on_success do
+          events << Thread.current
+          started << true
+          sleep(0.05)
+          events << :finished
+        end
+      ensure
+        started.close
+      end
+      future.await
+      events << :awaited
+      thread.join
+
+      assert_equal([thread, :finished, :awaited], Array.new(3) { events.pop })
+    ensure
+      trap(:USR1, handler || 'DEFAULT')
+    end
+  end
+
+  def test_await_after_interrupted_registration
+    with_full_callback_queue do |gate|
+      StallingProxy.open do |proxy|
+        session = proxy.cluster.connect
+        statement = session.prepare('SELECT * FROM system.local;')
+        proxy.stall
+
+        futures, futures_registered_again = Array.new(2) do
+          %i[on_success on_failure].map do |method|
+            future = session.execute_async(statement)
+
+            assert_raises(Timeout::Error) { Timeout.timeout(0.1) { future.public_send(method) {} } }
+            future
+          end
+        end
+        gate.close
+        finished = futures_registered_again.map do |future|
+          queue = Queue.new
+          future.on_success do
+            sleep(0.05)
+            queue << true
+          end
+          queue
+        end
+        proxy.resume
+
+        Timeout.timeout(10) do
+          futures_registered_again.zip(finished) do |future, queue|
+            future.await
+
+            assert_equal(1, queue.size)
+          end
+          futures.each(&:await)
+        end
+      end
+    end
+  end
+
+  def test_await_returns_when_registration_in_other_thread_is_interrupted
+    with_full_callback_queue do
+      StallingProxy.open do |proxy|
+        session = proxy.cluster.connect
+        statement = session.prepare('SELECT * FROM system.local;')
+        proxy.stall
+        future = session.execute_async(statement)
+        awaiting = Thread.new { future.await }
+        Thread.pass until awaiting.stop?
+        registering = Thread.new { future.on_success {} }
+        Thread.pass until registering.stop?
+        proxy.resume
+        sleep(0.1)
+
+        assert_predicate(awaiting, :alive?)
+
+        registering.kill
+
+        assert_same(awaiting, awaiting.join(10))
+      end
+    end
+  end
+
+  def test_concurrent_registrations_of_same_callback
+    with_full_callback_queue do |gate|
+      StallingProxy.open do |proxy|
+        session = proxy.cluster.connect
+        statement = session.prepare('SELECT * FROM system.local;')
+        proxy.stall
+        future = session.execute_async(statement)
+        called = Queue.new
+        # This waits for the queue, so the other threads wait for this one.
+        registering = Thread.new { future.on_failure {} }
+        Thread.pass until registering.stop?
+        threads = Array.new(2) do
+          Thread.new do
+            future.on_success { called << true }
+          rescue Ilios::Cassandra::ExecutionError => e
+            e.message
+          end
+        end
+        Thread.pass until threads.all?(&:stop?)
+        gate.close
+        results = threads.map(&:value)
+        proxy.resume
+        future.await
+
+        assert_equal(1, results.count(future))
+        assert_equal(1, results.count('It should not call twice'))
+        assert_equal(1, called.size)
+      end
+    end
+  end
+
   def test_on_success
     statement = Ilios::Cassandra.session.prepare('SELECT * FROM ilios.test;')
     future = Ilios::Cassandra.session.execute_async(statement)
@@ -276,6 +409,22 @@ class FutureTest < Minitest::Test
   end
 
   private
+
+  def with_full_callback_queue
+    gate = Queue.new
+    StallingProxy.open do |proxy|
+      session = proxy.cluster.connect
+      statement = session.prepare('SELECT * FROM system.local;')
+      proxy.stall
+      # 5 futures for the pool threads and 100 for the queue.
+      futures = Array.new(105) { session.execute_async(statement).on_success { gate.pop } }
+      proxy.resume
+      yield(gate)
+    ensure
+      gate.close
+      futures&.each(&:await)
+    end
+  end
 
   # A future that is already completed runs its callback in the registering
   # thread, so register again until the callback is left to the thread pool.

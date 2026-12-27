@@ -175,6 +175,7 @@ extern int nogvl_future_wait_protect(CassFuture *future);
 extern void nogvl_event_init(nogvl_event *event);
 extern void nogvl_event_destroy(nogvl_event *event);
 extern void nogvl_event_set(nogvl_event *event);
+extern void nogvl_event_reset(nogvl_event *event);
 extern void nogvl_event_wait(nogvl_event *event);
 extern VALUE session_create(CassSession *session);
 extern void session_free_later(CassSession *session, CassFuture *future);

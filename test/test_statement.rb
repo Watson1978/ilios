@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative 'helper'
+require_relative 'stalling_proxy'
 
 class StatementTest < Minitest::Test
   def setup
@@ -467,6 +468,27 @@ class StatementTest < Minitest::Test
     assert_nil(results.first['list'])
     assert_nil(results.first['set'])
     assert_nil(results.first['map'])
+  end
+
+  def test_bind_nested_collections_with_unknown_element_type
+    # The metadata of a response has the name and the type IDs of each column.
+    column = ->(name, *types) { [name.bytesize, name, *types].pack('na*n*') }
+    unknown = 0x99
+    replacements = {
+      column.call('nested_list', 0x20, 0x20, 0x09) => column.call('nested_list', 0x20, 0x20, unknown),
+      column.call('nested_map', 0x21, 0x0d, 0x22, 0x09) => column.call('nested_map', 0x21, 0x0d, 0x22, unknown)
+    }
+
+    StallingProxy.open do |proxy|
+      proxy.rewrite_responses { |data| data.gsub(Regexp.union(replacements.keys), replacements) }
+      statement = proxy.cluster.connect.prepare(<<~CQL)
+        INSERT INTO ilios.test (id, nested_list, nested_map) VALUES (?, ?, ?);
+      CQL
+
+      assert_same(statement, statement.bind(nested_list: [], nested_map: {}))
+      assert_raises(TypeError) { statement.bind(nested_list: [[1]]) }
+      assert_raises(TypeError) { statement.bind(nested_map: { x: [1] }) }
+    end
   end
 
   def test_bind_collection_snapshot

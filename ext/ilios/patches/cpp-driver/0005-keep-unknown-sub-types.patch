@@ -1,0 +1,77 @@
+--- a/src/result_response.cpp
++++ b/src/result_response.cpp
+@@ -125,8 +125,14 @@
+       case CASS_VALUE_TYPE_TUPLE:
+         return decode_tuple();
+ 
+-      default:
+-        return cache_.by_value_type(value_type);
++      default: {
++        DataType::ConstPtr type(cache_.by_value_type(value_type));
++        if (type) return type;
++
++        // Not NIL, because DataType::equals() crashes if a sub-type is NULL.
++        if (!unknown_) unknown_.reset(new DataType(CASS_VALUE_TYPE_UNKNOWN));
++        return unknown_;
++      }
+     }
+   }
+ 
+@@ -142,11 +148,18 @@
+     return DataType::ConstPtr(new CustomType(class_name.to_string()));
+   }
+ 
++  bool decode_sub_type(DataType::Vec* types) {
++    DataType::ConstPtr type(decode());
++    if (!type) return false;
++    types->push_back(type);
++    return true;
++  }
++
+   DataType::ConstPtr decode_collection(CassValueType collection_type) {
+     DataType::Vec types;
+-    types.push_back(decode());
++    if (!decode_sub_type(&types)) return DataType::NIL;
+     if (collection_type == CASS_VALUE_TYPE_MAP) {
+-      types.push_back(decode());
++      if (!decode_sub_type(&types)) return DataType::NIL;
+     }
+     return DataType::ConstPtr(new CollectionType(collection_type, types, false));
+   }
+@@ -165,7 +178,9 @@
+     for (uint16_t i = 0; i < n; ++i) {
+       StringRef field_name;
+       if (!decoder_.decode_string(&field_name)) return DataType::NIL;
+-      fields.push_back(UserType::Field(field_name.to_string(), decode()));
++      DataType::ConstPtr type(decode());
++      if (!type) return DataType::NIL;
++      fields.push_back(UserType::Field(field_name.to_string(), type));
+     }
+     return DataType::ConstPtr(
+         new UserType(keyspace.to_string(), type_name.to_string(), fields, false));
+@@ -177,7 +192,7 @@
+ 
+     DataType::Vec types;
+     for (uint16_t i = 0; i < n; ++i) {
+-      types.push_back(decode());
++      if (!decode_sub_type(&types)) return DataType::NIL;
+     }
+     return DataType::ConstPtr(new TupleType(types, false));
+   }
+@@ -185,6 +200,7 @@
+ private:
+   Decoder& decoder_;
+   SimpleDataTypeCache& cache_;
++  DataType::ConstPtr unknown_;
+ };
+ 
+ void ResultResponse::set_metadata(const ResultMetadata::Ptr& metadata) {
+@@ -290,7 +306,7 @@
+ 
+       DataTypeDecoder type_decoder(decoder, cache);
+       def.data_type = DataType::ConstPtr(type_decoder.decode());
+-      if (def.data_type == DataType::NIL) return false;
++      if (!def.data_type || def.data_type->value_type() == CASS_VALUE_TYPE_UNKNOWN) return false;
+ 
+       (*metadata)->add(def);
+     }

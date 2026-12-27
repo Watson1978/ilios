@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative 'helper'
+require_relative 'stalling_proxy'
 
 class ResultTest < Minitest::Test
   def setup
@@ -284,6 +285,45 @@ class ResultTest < Minitest::Test
     assert_equal([[1, 2], [3]], row['nested_list'])
     assert_equal({ 'x' => Set[1, 2] }, row['nested_map'])
     # rubocop:enable Style/StringHashKeys
+  end
+
+  def test_each_with_unknown_element_type
+    statement = Ilios::Cassandra.session.prepare(<<~CQL)
+      INSERT INTO ilios.test (id, int, list, "set", map, nested_list, nested_map)
+      VALUES (?, 1, [1, 2, 3], {'a', 'b'}, {'k1': 1, 'k2': 2}, [[1, 2], [3]], {'x': {1, 2}});
+    CQL
+    id = Random.rand(2**60)
+    statement.bind(id: id)
+    Ilios::Cassandra.session.execute(statement)
+
+    # The metadata of a response has the name and the type IDs of each column.
+    column = ->(name, *types) { [name.bytesize, name, *types].pack('na*n*') }
+    unknown = 0x99
+    replacements = {
+      column.call('list', 0x20, 0x09) => column.call('list', 0x20, unknown),
+      column.call('set', 0x22, 0x0d) => column.call('set', 0x22, unknown),
+      column.call('map', 0x21, 0x0d, 0x02) => column.call('map', 0x21, 0x0d, unknown),
+      column.call('nested_list', 0x20, 0x20, 0x09) => column.call('nested_list', 0x20, 0x20, unknown),
+      column.call('nested_map', 0x21, 0x0d, 0x22, 0x09) => column.call('nested_map', 0x21, unknown, 0x22, 0x09)
+    }
+
+    StallingProxy.open do |proxy|
+      proxy.rewrite_responses { |data| data.gsub(Regexp.union(replacements.keys), replacements) }
+      session = proxy.cluster.connect
+      statement = session.prepare(<<~CQL)
+        SELECT int, list, "set", map, nested_list, nested_map FROM ilios.test WHERE id = ?;
+      CQL
+      statement.bind(id: id)
+      row = nil
+      capture_io { row = session.execute(statement).first }
+
+      assert_equal(1, row['int'])
+      assert_equal(:unsupported_column_type, row['list'])
+      assert_equal(:unsupported_column_type, row['set'])
+      assert_equal(:unsupported_column_type, row['map'])
+      assert_equal(%i[unsupported_column_type unsupported_column_type], row['nested_list'])
+      assert_equal(:unsupported_column_type, row['nested_map'])
+    end
   end
 
   def test_each_with_null_collections

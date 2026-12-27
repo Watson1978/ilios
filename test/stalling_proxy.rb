@@ -3,7 +3,7 @@
 require 'socket'
 
 # Forwards connections to Cassandra. It can hold back the responses to act like
-# a server that does not answer.
+# a server that does not answer, or change them to act like a broken server.
 class StallingProxy
   def self.open
     proxy = new
@@ -17,6 +17,7 @@ class StallingProxy
     @mutex = Mutex.new
     @resumed = ConditionVariable.new
     @stalled = false
+    @rewriter = nil
     @sockets = []
     @thread = Thread.new { accept_connections }
   end
@@ -45,6 +46,11 @@ class StallingProxy
     end
   end
 
+  # The block receives a whole response frame and returns the data to send.
+  def rewrite_responses(&block)
+    @mutex.synchronize { @rewriter = block }
+  end
+
   def close
     @thread.kill
     @thread.join
@@ -60,8 +66,13 @@ class StallingProxy
       client = @server.accept
       cassandra = TCPSocket.new(CASSANDRA_HOST, 9042)
       @mutex.synchronize { @sockets.push(client, cassandra) }
-      forward(client, cassandra)
-      forward(cassandra, client) { wait_while_stalled }
+      forward(client, cassandra) { client.readpartial(65_536) }
+      forward(cassandra, client) do
+        response = read_response(cassandra)
+        wait_while_stalled
+        rewriter = @mutex.synchronize { @rewriter }
+        rewriter ? rewriter.call(response) : response
+      end
     end
   end
 
@@ -69,15 +80,19 @@ class StallingProxy
     Thread.new do
       # Closing the sockets can raise other errors than IOError here.
       Thread.current.report_on_exception = false
-      loop do
-        data = from.readpartial(65_536)
-        yield if block_given?
-        to.write(data)
-      end
+      loop { to.write(yield) }
     rescue IOError, SystemCallError
       from.close
       to.close
     end
+  end
+
+  # A frame has a header of 9 bytes, which ends with the length of the body.
+  def read_response(socket)
+    header = socket.read(9)
+    raise(EOFError) if header&.bytesize != 9
+
+    header + socket.read(header.unpack1('@5N'))
   end
 
   def wait_while_stalled

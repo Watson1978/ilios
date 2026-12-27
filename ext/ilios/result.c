@@ -277,6 +277,18 @@ static VALUE result_convert_collection(const CassValue *value, CassValueType typ
     return rb_ensure(result_convert_collection_body, (VALUE)&args, result_convert_collection_ensure, (VALUE)iterator);
 }
 
+static VALUE result_unsupported_type(CassValueType type)
+{
+    rb_warn("Unsupported type: %d", type);
+    return sym_unsupported_column_type;
+}
+
+static bool result_unknown_element_type_p(const CassValue *value, CassValueType type)
+{
+    return cass_value_primary_sub_type(value) == CASS_VALUE_TYPE_UNKNOWN ||
+           (type == CASS_VALUE_TYPE_MAP && cass_value_secondary_sub_type(value) == CASS_VALUE_TYPE_UNKNOWN);
+}
+
 static VALUE result_convert_value(const CassValue *value, VALUE key)
 {
     const CassValueType type = cass_value_type(value);
@@ -364,11 +376,14 @@ static VALUE result_convert_value(const CassValue *value, VALUE key)
     case CASS_VALUE_TYPE_LIST:
     case CASS_VALUE_TYPE_SET:
     case CASS_VALUE_TYPE_MAP:
+        // The driver crashes if it reads an element of a type it does not know.
+        if (result_unknown_element_type_p(value, type)) {
+            return result_unsupported_type(CASS_VALUE_TYPE_UNKNOWN);
+        }
         return result_convert_collection(value, type, key);
 
     default:
-        rb_warn("Unsupported type: %d", type);
-        return sym_unsupported_column_type;
+        return result_unsupported_type(type);
     }
 }
 

@@ -131,17 +131,17 @@ static void future_lock_native_thread(void)
     }
 }
 
-static void future_sized_queue_push(VALUE queue, VALUE future)
+static void future_sized_queue_push(VALUE queue, VALUE entry)
 {
     VALUE options = rb_hash_new();
-    VALUE args[] = { future, options };
+    VALUE args[] = { entry, options };
 
     // Lock the native thread only if this has to wait. If the main thread of a
     // Ractor is locked, Ruby 3.4 leaves a native thread behind.
     rb_hash_aset(options, sym_timeout, INT2FIX(0));
     if (NIL_P(rb_funcallv_kw(queue, id_push, 2, args, RB_PASS_KEYWORDS))) {
         future_lock_native_thread();
-        rb_funcall(queue, id_push, 1, future);
+        rb_funcall(queue, id_push, 1, entry);
     }
 }
 #else
@@ -149,20 +149,47 @@ static void future_lock_native_thread(void)
 {
 }
 
-static void future_sized_queue_push(VALUE queue, VALUE future)
+static void future_sized_queue_push(VALUE queue, VALUE entry)
 {
-    rb_funcall(queue, id_push, 1, future);
+    rb_funcall(queue, id_push, 1, entry);
 }
 #endif
 
-static inline void future_queue_push(CassandraFuture *cassandra_future, VALUE future)
-{
-    future_thread_pools *pools = future_thread_pools_get();
-    future_thread_pool *pool = future_thread_pool_get(pools, cassandra_future);
+struct queue_push_arg {
+    CassandraFuture *cassandra_future;
+    VALUE entry;
+};
 
-    cassandra_future->pools_id = pools->id;
-    future_sized_queue_push(pool->queue, future);
+static VALUE future_queue_push_body(VALUE ptr)
+{
+    struct queue_push_arg *arg = (struct queue_push_arg *)ptr;
+    future_thread_pools *pools = future_thread_pools_get();
+    future_thread_pool *pool = future_thread_pool_get(pools, arg->cassandra_future);
+
+    arg->cassandra_future->pools_id = pools->id;
+    future_sized_queue_push(pool->queue, arg->entry);
     future_thread_pool_prepare_thread(pool);
+    return Qnil;
+}
+
+static void future_queue_push(CassandraFuture *cassandra_future, VALUE future)
+{
+    struct queue_push_arg arg = { cassandra_future, rb_ary_new_from_args(1, future) };
+    int state = 0;
+
+    nogvl_event_reset(&cassandra_future->finished);
+    rb_protect(future_queue_push_body, (VALUE)&arg, &state);
+    if (state) {
+        // Take back the registration. There is only one callback because the
+        // second one is not pushed. The queue may already hold the entry, so
+        // empty it to make the pool thread ignore it.
+        rb_ary_clear(arg.entry);
+        cassandra_future->on_success_block = 0;
+        cassandra_future->on_failure_block = 0;
+        // Another thread may already wait for the callback in #await.
+        nogvl_event_set(&cassandra_future->finished);
+        rb_jump_tag(state);
+    }
 }
 
 static inline VALUE future_queue_pop(future_thread_pool *pool)
@@ -277,13 +304,23 @@ static VALUE future_result_yielder_synchronize(VALUE future)
     return Qnil;
 }
 
-static VALUE future_result_yielder_body(VALUE future)
+static VALUE future_result_yielder_body(VALUE entry)
 {
     CassandraFuture *cassandra_future;
+    VALUE future = rb_ary_entry(entry, 0);
 
+    if (NIL_P(future)) {
+        return Qnil;
+    }
     GET_FUTURE(future, cassandra_future);
 
     nogvl_future_wait(cassandra_future->future);
+    RB_GC_GUARD(future);
+    // Do not lock the mutex if the registration was taken back during the wait.
+    // A thread that registers again can hold it until the queue has space.
+    if (RARRAY_LEN(entry) == 0) {
+        return Qnil;
+    }
     return rb_mutex_synchronize(cassandra_future->proc_mutex, future_result_yielder_synchronize, future);
 }
 
@@ -296,9 +333,16 @@ static VALUE future_result_yielder_ensure(VALUE future)
     return Qnil;
 }
 
-static VALUE future_result_yielder(VALUE future)
+static VALUE future_result_yielder_entry_ensure(VALUE entry)
 {
-    return rb_ensure(future_result_yielder_body, future, future_result_yielder_ensure, future);
+    VALUE future = rb_ary_entry(entry, 0);
+
+    return NIL_P(future) ? Qnil : future_result_yielder_ensure(future);
+}
+
+static VALUE future_result_yielder(VALUE entry)
+{
+    return rb_ensure(future_result_yielder_body, entry, future_result_yielder_entry_ensure, entry);
 }
 
 static bool future_exception_terminates_thread(VALUE error)
@@ -346,7 +390,7 @@ static VALUE future_report_exception(VALUE error)
     return Qnil;
 }
 
-static VALUE future_result_yielder_rescue(VALUE future, VALUE error)
+static VALUE future_result_yielder_rescue(VALUE entry, VALUE error)
 {
     VALUE thread = rb_thread_current();
     VALUE report_on_exception = rb_funcall(thread, id_report_on_exception, 0);
@@ -373,11 +417,11 @@ static VALUE future_result_yielder_thread(void *arg)
 
     future_lock_native_thread();
     while (1) {
-        VALUE future = future_queue_pop(pool);
+        VALUE entry = future_queue_pop(pool);
         // Dead threads are only replaced on the next push, so keep this one alive
         // for the futures that are already queued.
-        rb_rescue2(future_result_yielder, future,
-                   future_result_yielder_rescue, future,
+        rb_rescue2(future_result_yielder, entry,
+                   future_result_yielder_rescue, entry,
                    rb_eException, (VALUE)0);
     }
     return Qnil;
@@ -414,12 +458,35 @@ static bool future_queued_in_other_ractor(CassandraFuture *cassandra_future)
     return pools == NULL || pools->id != cassandra_future->pools_id;
 }
 
+static void future_check_not_registered(VALUE block)
+{
+    if (block) {
+        rb_raise(eExecutionError, "It should not call twice");
+    }
+}
+
+static void future_ready_callback(CassandraFuture *cassandra_future, VALUE future, bool callable)
+{
+    if (callable && !cassandra_future->yielded) {
+        // Another callback may have set the event. #await has to wait for this one.
+        nogvl_event_reset(&cassandra_future->finished);
+        rb_ensure(future_result_yielder_synchronize, future, future_result_yielder_ensure, future);
+    } else if (cassandra_future->pools_id == 0) {
+        // The pool thread sets the event itself once it has yielded;
+        // setting it here too would let #await return before that happens.
+        nogvl_event_set(&cassandra_future->finished);
+    }
+}
+
 static VALUE future_on_success_synchronize(VALUE future)
 {
     CassandraFuture *cassandra_future;
     bool wakeup_thread = false;
 
     GET_FUTURE(future, cassandra_future);
+
+    // Another thread may have registered one while this thread waited for the mutex.
+    future_check_not_registered(cassandra_future->on_success_block);
 
     if (!cassandra_future->on_failure_block) {
         // Invoke the callback with thread pool only once
@@ -429,15 +496,7 @@ static VALUE future_on_success_synchronize(VALUE future)
     RB_OBJ_WRITE(future, &cassandra_future->on_success_block, rb_block_proc());
 
     if (cass_future_ready(cassandra_future->future)) {
-        // The pool thread sets the event itself once it has yielded;
-        // setting it here too would let #await return before that happens.
-        if (cassandra_future->pools_id == 0) {
-            nogvl_event_set(&cassandra_future->finished);
-        }
-        if (!cassandra_future->yielded &&
-            future_succeeded(cassandra_future)) {
-            rb_ensure(future_result_yielder_synchronize, future, future_result_yielder_ensure, future);
-        }
+        future_ready_callback(cassandra_future, future, future_succeeded(cassandra_future));
         return future;
     }
 
@@ -465,9 +524,7 @@ static VALUE future_on_success(VALUE self)
 
     GET_FUTURE(self, cassandra_future);
 
-    if (cassandra_future->on_success_block) {
-        rb_raise(eExecutionError, "It should not call twice");
-    }
+    future_check_not_registered(cassandra_future->on_success_block);
     if (!rb_block_given_p()) {
         rb_raise(rb_eArgError, "no block given");
     }
@@ -485,6 +542,9 @@ static VALUE future_on_failure_synchronize(VALUE future)
 
     GET_FUTURE(future, cassandra_future);
 
+    // Another thread may have registered one while this thread waited for the mutex.
+    future_check_not_registered(cassandra_future->on_failure_block);
+
     if (!cassandra_future->on_success_block) {
         // Invoke the callback with thread pool only once
         wakeup_thread = true;
@@ -493,13 +553,7 @@ static VALUE future_on_failure_synchronize(VALUE future)
     RB_OBJ_WRITE(future, &cassandra_future->on_failure_block, rb_block_proc());
 
     if (cass_future_ready(cassandra_future->future)) {
-        if (cassandra_future->pools_id == 0) {
-            nogvl_event_set(&cassandra_future->finished);
-        }
-        if (!cassandra_future->yielded &&
-            !future_succeeded(cassandra_future)) {
-            rb_ensure(future_result_yielder_synchronize, future, future_result_yielder_ensure, future);
-        }
+        future_ready_callback(cassandra_future, future, !future_succeeded(cassandra_future));
         return future;
     }
 
@@ -527,9 +581,7 @@ static VALUE future_on_failure(VALUE self)
 
     GET_FUTURE(self, cassandra_future);
 
-    if (cassandra_future->on_failure_block) {
-        rb_raise(eExecutionError, "It should not call twice");
-    }
+    future_check_not_registered(cassandra_future->on_failure_block);
     if (!rb_block_given_p()) {
         rb_raise(rb_eArgError, "no block given");
     }

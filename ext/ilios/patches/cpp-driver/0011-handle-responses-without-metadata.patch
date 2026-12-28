@@ -1,0 +1,53 @@
+--- a/src/control_connection.cpp
++++ b/src/control_connection.cpp
+@@ -75,7 +75,8 @@
+       , callback_(callback) {}
+ 
+   virtual void on_internal_set(ResponseMessage* response) {
+-    if (response->opcode() != CQL_OPCODE_RESULT) {
++    if (response->opcode() != CQL_OPCODE_RESULT ||
++        has_rows_without_metadata(response->response_body())) {
+       control_connection_->defunct();
+       return;
+     }
+--- a/src/request_callback.cpp
++++ b/src/request_callback.cpp
+@@ -283,6 +283,11 @@
+ }
+ 
+ void ChainedRequestCallback::on_internal_set(ResponseMessage* response) {
++  if (has_rows_without_metadata(response->response_body())) {
++    on_internal_error(CASS_ERROR_LIB_UNEXPECTED_RESPONSE,
++                      "Expected metadata but no metadata in response");
++    return;
++  }
+   response_ = response->response_body();
+   maybe_finish();
+ }
+--- a/src/result_response.cpp
++++ b/src/result_response.cpp
+@@ -358,6 +358,8 @@
+   }
+   CHECK_RESULT(
+       decode_metadata(decoder, &metadata_, decoder.protocol_version() >= CASS_PROTOCOL_VERSION_V4));
++  // Parameters are always looked up in the metadata, so it must not be missing.
++  if (!metadata_) metadata_.reset(new ResultMetadata(0, this->buffer()));
+   CHECK_RESULT(decode_metadata(decoder, &result_metadata_));
+   return true;
+ }
+--- a/src/result_response.hpp
++++ b/src/result_response.hpp
+@@ -120,6 +120,13 @@
+   DISALLOW_COPY_AND_ASSIGN(ResultResponse);
+ };
+ 
++// Such rows can't be read by the column names.
++inline bool has_rows_without_metadata(const Response::Ptr& response) {
++  if (response->opcode() != CQL_OPCODE_RESULT) return false;
++  const ResultResponse* result = static_cast<const ResultResponse*>(response.get());
++  return result->row_count() > 0 && result->no_metadata();
++}
++
+ }}} // namespace datastax::internal::core
+ 
+ EXTERNAL_TYPE(datastax::internal::core::ResultResponse, CassResult)

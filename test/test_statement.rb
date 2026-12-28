@@ -491,6 +491,23 @@ class StatementTest < Minitest::Test
     end
   end
 
+  def test_bind_without_parameter_metadata
+    # The statement ID and the flag that says the metadata of the parameters is missing.
+    prepared = [4, 2, 'id', 4, 1, 0, 4, 0].pack('Nna*N5')
+
+    StallingProxy.open do |proxy|
+      session = proxy.cluster.connect
+      proxy.rewrite_responses do |frame|
+        next frame unless frame.getbyte(4) == 8
+
+        frame.byteslice(0, 5) + [prepared.bytesize].pack('N') + prepared
+      end
+      statement = session.prepare('INSERT INTO ilios.test (id) VALUES (?);')
+
+      assert_raises(Ilios::Cassandra::StatementError) { statement.bind(id: 1) }
+    end
+  end
+
   def test_bind_collection_snapshot
     list = [1, 2]
     # rubocop:disable Style/StringHashKeys

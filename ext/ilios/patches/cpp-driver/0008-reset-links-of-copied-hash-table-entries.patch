@@ -1,0 +1,12 @@
+--- a/src/hash_table.hpp
++++ b/src/hash_table.hpp
+@@ -161,6 +161,9 @@
+ 
+ template <class T>
+ void CaseInsensitiveHashTable<T>::add_index(T* entry) {
++  // The entry can be a copy that still points to an entry of another table.
++  entry->next = NULL;
++
+   size_t h = hash::fnv1a(entry->name.data(), entry->name.size(), ::tolower) & index_mask_;
+ 
+   if (index_[h] == NULL) {

@@ -2,6 +2,7 @@
 
 require_relative 'helper'
 require_relative 'stalling_proxy'
+require 'timeout'
 
 class ClusterTest < Minitest::Test
   def test_uninitialized_cluster
@@ -292,6 +293,31 @@ class ClusterTest < Minitest::Test
       assert_kind_of(Ilios::Cassandra::Session, proxy.cluster.connect)
       assert(rewritten)
     end
+  end
+
+  def test_connect_with_type_fields_that_differ_only_in_case
+    schemaless_cluster = Ilios::Cassandra::Cluster.new
+    schemaless_cluster.hosts([CASSANDRA_HOST])
+    schemaless_cluster.use_schema(false)
+    session = schemaless_cluster.connect
+    execute = ->(cql) { session.execute(session.prepare(cql)) }
+
+    execute.call('CREATE TYPE IF NOT EXISTS ilios.case_type ("a" int, "A" int);')
+    execute.call(<<~CQL)
+      CREATE TYPE IF NOT EXISTS ilios.nested_case_type (
+        x frozen<case_type>,
+        y frozen<case_type>,
+        z frozen<case_type>
+      );
+    CQL
+
+    cluster = Ilios::Cassandra::Cluster.new
+    cluster.hosts([CASSANDRA_HOST])
+
+    assert_kind_of(Ilios::Cassandra::Session, Timeout.timeout(20) { cluster.connect })
+  ensure
+    execute&.call('DROP TYPE IF EXISTS ilios.nested_case_type;')
+    execute&.call('DROP TYPE IF EXISTS ilios.case_type;')
   end
 
   def test_num_threads_io

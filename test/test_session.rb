@@ -61,6 +61,26 @@ class SessionTest < Minitest::Test
     assert_kind_of(Ilios::Cassandra::Result, Ilios::Cassandra.session.execute(statement))
   end
 
+  def test_execute_with_invalid_partition_key_index
+    StallingProxy.open do |proxy|
+      session = proxy.cluster.connect
+
+      [[0], [0, 1]].each do |indices|
+        proxy.rewrite_responses do |frame|
+          next frame unless frame.getbyte(4) == 8 && frame.unpack1('@9N') == 4
+
+          # The indices follow the statement ID, the flags and the number of the parameters.
+          offset = frame.unpack1('@13n') + 23
+          body = frame.byteslice(9...offset) + [indices.size, *indices].pack('Nn*') + frame.byteslice((offset + 4)..)
+          frame.byteslice(0, 5) + [body.bytesize].pack('N') + body
+        end
+        statement = session.prepare('SELECT key FROM system.local;')
+
+        assert_equal('local', session.execute(statement).first['key'])
+      end
+    end
+  end
+
   def test_prepare_async
     # invalid query
     assert_raises(TypeError) { Ilios::Cassandra.session.prepare_async(Object.new) }

@@ -1,0 +1,24 @@
+--- a/src/statement.cpp
++++ b/src/statement.cpp
+@@ -520,8 +520,12 @@
+                                       String* routing_key) const {
+   if (key_indices.empty()) return false;
+ 
++  // The indices come from the server and can be out of range.
++  for (Vector<size_t>::const_iterator i = key_indices.begin(); i != key_indices.end(); ++i) {
++    if (*i >= elements().size()) return false;
++  }
++
+   if (key_indices.size() == 1) {
+-    assert(key_indices.front() < elements().size());
+     const AbstractData::Element& element(elements()[key_indices.front()]);
+     if (element.is_unset() || element.is_null()) {
+       return false;
+@@ -532,7 +536,6 @@
+     size_t length = 0;
+ 
+     for (Vector<size_t>::const_iterator i = key_indices.begin(); i != key_indices.end(); ++i) {
+-      assert(*i < elements().size());
+       const AbstractData::Element& element(elements()[*i]);
+       if (element.is_unset() || element.is_null()) {
+         return false;

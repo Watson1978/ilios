@@ -1,0 +1,46 @@
+--- a/src/result_response.cpp
++++ b/src/result_response.cpp
+@@ -103,9 +103,26 @@
+ public:
+   DataTypeDecoder(Decoder& decoder, SimpleDataTypeCache& cache)
+       : decoder_(decoder)
+-      , cache_(cache) {}
++      , cache_(cache)
++      , depth_(0) {}
+ 
+   DataType::ConstPtr decode() {
++    // Nested types are read recursively, so limit them to not exhaust the stack.
++    if (depth_ > MAX_DEPTH) {
++      LOG_ERROR("Data type is nested more than %d levels deep", MAX_DEPTH);
++      return DataType::NIL;
++    }
++
++    ++depth_;
++    DataType::ConstPtr type(decode_type());
++    --depth_;
++    return type;
++  }
++
++private:
++  static const int MAX_DEPTH = 100;
++
++  DataType::ConstPtr decode_type() {
+     decoder_.set_type("data type");
+     uint16_t value_type;
+     if (!decoder_.decode_uint16(value_type)) return DataType::NIL;
+@@ -136,7 +153,6 @@
+     }
+   }
+ 
+-private:
+   DataType::ConstPtr decode_custom() {
+     StringRef class_name;
+     if (!decoder_.decode_string(&class_name)) return DataType::NIL;
+@@ -201,6 +217,7 @@
+   Decoder& decoder_;
+   SimpleDataTypeCache& cache_;
+   DataType::ConstPtr unknown_;
++  int depth_;
+ };
+ 
+ void ResultResponse::set_metadata(const ResultMetadata::Ptr& metadata) {

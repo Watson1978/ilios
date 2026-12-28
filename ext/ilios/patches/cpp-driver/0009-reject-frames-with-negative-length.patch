@@ -1,0 +1,14 @@
+--- a/src/response.cpp
++++ b/src/response.cpp
+@@ -139,6 +139,11 @@
+ 
+       decode_int32(buffer, length_);
+ 
++      if (length_ < 0) {
++        LOG_ERROR("Received a frame with a negative length: %d", length_);
++        return -1;
++      }
++
+       is_header_received_ = true;
+ 
+       // If a deprecated version of the protocol is encountered then we fake

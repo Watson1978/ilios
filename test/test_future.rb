@@ -111,6 +111,23 @@ class FutureTest < Minitest::Test
     end
   end
 
+  def test_await_after_gc_while_creating_future
+    session = Ilios::Cassandra.session
+    statement = session.prepare('SELECT * FROM ilios.test;')
+    # A major GC would mark the mutex and hide a missing write barrier. Run one
+    # now so that none is due soon. 0x01 keeps GC.stress from forcing them. With
+    # `true`, this test passes without the write barrier on Ruby 3.4 and 4.0.
+    GC.start
+    GC.stress = 0x01
+    future = session.execute_async(statement)
+    GC.stress = false
+    GC.start(full_mark: false)
+
+    assert_same(future, future.await)
+  ensure
+    GC.stress = false
+  end
+
   def test_await_in_own_callback
     statement = Ilios::Cassandra.session.prepare('SELECT * FROM ilios.test;')
     future = Ilios::Cassandra.session.execute_async(statement)

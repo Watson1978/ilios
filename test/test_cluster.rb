@@ -304,6 +304,21 @@ class ClusterTest < Minitest::Test
     end
   end
 
+  def test_connect_without_column_metadata
+    # A row and the flag that says the metadata of the columns is missing.
+    rows = [2, 4, 1, 1].pack('N4')
+
+    StallingProxy.open do |proxy|
+      proxy.rewrite_responses do |frame|
+        next frame unless frame.getbyte(4) == 8
+
+        frame.byteslice(0, 5) + [rows.bytesize].pack('N') + rows
+      end
+
+      assert_raises(Ilios::Cassandra::ConnectError) { proxy.cluster.connect }
+    end
+  end
+
   def test_connect_with_broken_type_in_schema
     cell = ->(text) { [text.bytesize, text].pack('Na*') }
     rewritten = false

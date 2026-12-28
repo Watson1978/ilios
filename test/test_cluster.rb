@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative 'helper'
+require_relative 'stalling_proxy'
 
 class ClusterTest < Minitest::Test
   def test_uninitialized_cluster
@@ -275,6 +276,22 @@ class ClusterTest < Minitest::Test
     cluster.hosts([CASSANDRA_HOST])
 
     assert_kind_of(Ilios::Cassandra::Session, cluster.connect)
+  end
+
+  def test_connect_with_broken_type_in_schema
+    cell = ->(text) { [text.bytesize, text].pack('Na*') }
+    rewritten = false
+
+    StallingProxy.open do |proxy|
+      proxy.rewrite_responses do |frame|
+        body = frame.byteslice(9..)
+        rewritten = true if body.sub!(cell.call('list<frozen<list<int>>>'), cell.call('list<>'))
+        frame.byteslice(0, 5) + [body.bytesize].pack('N') + body
+      end
+
+      assert_kind_of(Ilios::Cassandra::Session, proxy.cluster.connect)
+      assert(rewritten)
+    end
   end
 
   def test_num_threads_io

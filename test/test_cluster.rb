@@ -289,6 +289,21 @@ class ClusterTest < Minitest::Test
     end
   end
 
+  def test_connect_with_negative_count_in_response
+    # Each body ends with the count of failures or columns.
+    read_failure = [0, [0x1300, 0, 1, 0, 1, -1].pack('NnnNNl>')]
+    rows = [8, [2, 0, -1].pack('NNl>')]
+
+    StallingProxy.open do |proxy|
+      [read_failure, rows].each do |opcode, body|
+        # The driver reads the failures only in responses of protocol version 5 or later.
+        proxy.rewrite_responses { |frame| [0x85, 0, frame.byteslice(2, 2), opcode, body.bytesize, body].pack('CCa2CNa*') }
+
+        assert_raises(Ilios::Cassandra::ConnectError) { proxy.cluster.connect }
+      end
+    end
+  end
+
   def test_connect_with_broken_type_in_schema
     cell = ->(text) { [text.bytesize, text].pack('Na*') }
     rewritten = false

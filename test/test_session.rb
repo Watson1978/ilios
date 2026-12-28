@@ -30,6 +30,27 @@ class SessionTest < Minitest::Test
     assert_predicate(error.message, :valid_encoding?)
   end
 
+  def test_prepare_with_deeply_nested_type
+    # The metadata of a response has the name and the type IDs of each column.
+    column = ->(name, *types) { [name.bytesize, name, *types].pack('na*n*') }
+    type = column.call('list', 0x20, 0x09)
+    nested_type = column.call('list', *Array.new(200_000, 0x20), 0x09)
+
+    StallingProxy.open do |proxy|
+      proxy.rewrite_responses do |frame|
+        next frame unless frame.include?(type)
+
+        body = frame.byteslice(9..).sub(type, nested_type)
+        frame.byteslice(0, 5) + [body.bytesize].pack('N') + body
+      end
+      session = proxy.cluster.connect
+
+      assert_raises(Ilios::Cassandra::ExecutionError) do
+        session.prepare('INSERT INTO ilios.test (id, list) VALUES (?, ?);')
+      end
+    end
+  end
+
   def test_execute
     # invalid statement
     assert_raises(TypeError) { Ilios::Cassandra.session.execute(Object.new) }

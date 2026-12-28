@@ -279,6 +279,16 @@ class ClusterTest < Minitest::Test
     assert_kind_of(Ilios::Cassandra::Session, cluster.connect)
   end
 
+  def test_connect_with_negative_length_in_response
+    StallingProxy.open do |proxy|
+      [-(2**31), -1].each do |length|
+        proxy.rewrite_responses { |frame| frame.byteslice(0, 5) + [length].pack('l>') }
+
+        assert_raises(Ilios::Cassandra::ConnectError) { proxy.cluster.connect }
+      end
+    end
+  end
+
   def test_connect_with_broken_type_in_schema
     cell = ->(text) { [text.bytesize, text].pack('Na*') }
     rewritten = false

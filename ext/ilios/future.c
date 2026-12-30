@@ -439,7 +439,7 @@ VALUE future_create(CassFuture *future, VALUE session, VALUE statement, future_k
     cassandra_future->prepared = NULL;
     cassandra_future->session_obj = session;
     cassandra_future->statement_obj = statement;
-    cassandra_future->proc_mutex = rb_mutex_new();
+    RB_OBJ_WRITE(cassandra_future_obj, &cassandra_future->proc_mutex, rb_mutex_new());
     nogvl_event_init(&cassandra_future->finished);
     cassandra_future->yielded = false;
     cassandra_future->pools_id = 0;

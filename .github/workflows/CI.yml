@@ -82,6 +82,25 @@ jobs:
     - name: Run tests
       run: bundle exec rake test
 
+  build-linux-clang:
+    needs: ruby-versions
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    name: Linux, Clang
+    steps:
+    - uses: actions/checkout@v7
+    - name: Set up Ruby
+      uses: ruby/setup-ruby@v1
+      with:
+        ruby-version: ${{ needs.ruby-versions.outputs.latest }}
+        bundler-cache: true
+    - name: Build with Clang
+      run: bundle exec rake compile
+      env:
+        CC: clang
+        CXX: clang++
+
   test-macos:
     needs: ruby-versions
     runs-on: macos-latest

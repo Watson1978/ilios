@@ -29,7 +29,12 @@ end
 if RUBY_PLATFORM.include?('linux')
   require 'ruby_memcheck'
 
-  RubyMemcheck.config(binary_name: 'ilios')
+  # Ractor#value of Ruby 4.1 waits in a busy loop. Without fair scheduling,
+  # Valgrind can keep running this loop and never run the thread it waits for.
+  RubyMemcheck.config(
+    binary_name: 'ilios',
+    valgrind_options: [*RubyMemcheck::Configuration::DEFAULT_VALGRIND_OPTIONS, '--fair-sched=yes']
+  )
 
   namespace :test do
     RubyMemcheck::TestTask.new(:valgrind, &test_config)

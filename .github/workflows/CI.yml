@@ -101,6 +101,36 @@ jobs:
         CC: clang
         CXX: clang++
 
+  build-linux-openssl-1-1-1:
+    needs: ruby-versions
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    name: Linux, OpenSSL 1.1.1
+    steps:
+    - uses: actions/checkout@v7
+    - name: Set up Ruby
+      uses: ruby/setup-ruby@v1
+      with:
+        ruby-version: ${{ needs.ruby-versions.outputs.latest }}
+        bundler-cache: true
+    - name: Install OpenSSL 1.1.1
+      working-directory: ${{ runner.temp }}
+      run: |
+        curl -sSfLO --retry 3 https://github.com/openssl/openssl/releases/download/OpenSSL_1_1_1w/openssl-1.1.1w.tar.gz
+        echo "cf3098950cb4d853ad95c0841f1f9c6d3dc102dccfcacd521d93925208b76ac8  openssl-1.1.1w.tar.gz" | sha256sum -c
+        tar xf openssl-1.1.1w.tar.gz
+        cd openssl-1.1.1w
+        ./config --prefix="$RUNNER_TEMP/openssl" no-tests
+        make -j "$(nproc)"
+        make install_sw
+    - name: Build with OpenSSL 1.1.1
+      run: bundle exec rake compile
+      env:
+        OPENSSL_ROOT_DIR: ${{ runner.temp }}/openssl
+    - name: Check that OpenSSL 1.1.1 is used
+      run: ldd tmp/*/ilios/*/cpp-driver/lib/libcassandra.so | grep libssl.so.1.1
+
   test-macos:
     needs: ruby-versions
     runs-on: macos-latest

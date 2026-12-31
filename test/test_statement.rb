@@ -37,6 +37,9 @@ class StatementTest < Minitest::Test
 
     assert_nil(error.code)
 
+    # cpp-driver aborts the process on this name when it is built with assertions.
+    assert_raises(Ilios::Cassandra::StatementError) { @insert_statement.bind({ '"': 123 }) }
+
     # valid values
     # rubocop:disable-next Style/StringHashKeys
     assert_kind_of(Ilios::Cassandra::Statement, @insert_statement.bind({ 'id' => 1 }))

@@ -1,5 +1,34 @@
 # Change Log
 
+## 1.3.0
+
+- Support TLS connections with `Cluster#ssl`. By default, the certificate of each node must contain the IP address that the client connects to. Give `verify_identity: false` if your certificates contain only host names (#79)
+- Raise `FrozenError` when a method changes a frozen `Cluster`, `Statement` or `Result`. This fixes crashes when they are shared between Ractors (#56)
+- Fix crashes and hangs when `Future` callbacks are used in Ractors. Each Ractor now has its own threads to run callbacks (#60)
+- Fix broken rows and crashes when `Result#next_page` is called inside `Result#each` (#58)
+- Fix crash when several threads call `Result#next_page` on the same result. A call now raises `Ilios::Cassandra::ExecutionError` if another thread is already loading the next page (#58)
+- Fix `Timeout`, `Thread#kill` and signals having no effect while waiting for a response. They do not cancel the request itself, so a write can still be applied after a timeout (#59)
+- Fix memory leak when `Timeout`, `Thread#raise` or `Thread#kill` interrupts a request (#57)
+- Fix `Session#prepare` and `Session#prepare_async` sending freed memory when another thread changes the query string during the call (#57)
+- Fix memory leak when an `Enumerator` of `Result#each` is not read to the end (#80)
+- Fix `Future#await` hanging after callbacks raise exceptions (#48)
+- Fix `Future#await` hanging after the registration of a callback is interrupted, and returning while a callback is still running (#63)
+- Fix `Future#on_failure` not being called when `Session#prepare_async` gets no prepared statement (#49)
+- Fix crash when GC runs while creating a `Future` (#73)
+- Fix a mix of old and new values being written when a statement is executed after `Statement#bind` raised an exception (#55)
+- Fix writes being silently lost when `Statement#page_size` is 0. It now disables paging, like a negative value (#54)
+- Fix crashes, broken connections and truncated values when a request exceeds 2 GiB. Such a request now fails with an error before it is sent (#50, #52, #53)
+- Fix hang and crash with UDT fields that differ only in case (#68)
+- Fix crashes when a broken or malicious server sends an invalid response (#46, #64, #65, #66, #67, #69, #70, #71, #72)
+- Fix return types of `Statement#page_size=` and `Statement#idempotent=` in RBS (#62)
+- Fix installation with OpenSSL 4 (#45, #51)
+- Fix installation on Linux with Clang 20 or later (#75)
+- Fix installation when `CC` or `CXX` uses ccache or sccache (#78)
+- Require mini_portile2 2.8.7 or later, because older versions cannot build the bundled cpp-driver correctly (#77)
+- Update libuv to v1.53.0 (#61)
+
+The fixes in #50, #52, #53 and #65 to #72 are patches for the bundled cpp-driver. They have no effect on a driver given with `--with-cassandra-driver-dir`.
+
 ## 1.2.0
 
 - Fix cluster setters silently ignoring invalid values in `Cluster#port`, `#protocol_version`, `#connect_timeout`, `#request_timeout` and `#resolve_timeout` (#36)

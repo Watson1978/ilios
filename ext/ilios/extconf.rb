@@ -10,20 +10,35 @@ require 'rbconfig'
 have_func('malloc_usable_size')
 have_func('malloc_size')
 
+class CMakeRecipe < MiniPortileCMake
+  def cmake_compile_flags
+    flags = super
+    flags << "-DCMAKE_POLICY_VERSION_MINIMUM='3.5'"
+    flags.concat(launcher_flags('C', cc_cmd), launcher_flags('CXX', cxx_cmd))
+  end
+
+  private
+
+  # mini_portile2 uses the first word as the compiler, so "ccache gcc" becomes "ccache".
+  # Check the name of the launcher, because the second word can also be an option like "@file".
+  # Do not pass the options. Some of them break the build of cpp-driver, which uses -Werror.
+  def launcher_flags(language, command)
+    launcher, compiler = command.split
+    return [] unless compiler && %w[ccache sccache].include?(File.basename(launcher))
+
+    ["-DCMAKE_#{language}_COMPILER_LAUNCHER=#{launcher}", "-DCMAKE_#{language}_COMPILER=#{compiler}"]
+  end
+end
+
 module LibuvInstaller
   LIBUV_INSTALL_PATH = File.expand_path('libuv')
   private_constant :LIBUV_INSTALL_PATH
 
   @@special_install_path = nil
 
-  class LibuvRecipe < MiniPortileCMake
+  class LibuvRecipe < CMakeRecipe
     def configure_prefix
       "-DCMAKE_INSTALL_PREFIX=#{LIBUV_INSTALL_PATH}"
-    end
-
-    def cmake_compile_flags
-      flags = super
-      flags << "-DCMAKE_POLICY_VERSION_MINIMUM='3.5'"
     end
   end
 
@@ -63,7 +78,7 @@ module CassandraDriverInstaller
   CASSANDRA_CPP_DRIVER_INSTALL_PATH = File.expand_path('cpp-driver')
   private_constant :CASSANDRA_CPP_DRIVER_INSTALL_PATH
 
-  class CassandraRecipe < MiniPortileCMake
+  class CassandraRecipe < CMakeRecipe
     def initialize(name, version, **kwargs)
       ENV['LIBUV_ROOT_DIR'] ||= LibuvInstaller.special_install_path
 
@@ -76,7 +91,6 @@ module CassandraDriverInstaller
 
     def cmake_compile_flags
       flags = super
-      flags << "-DCMAKE_POLICY_VERSION_MINIMUM='3.5'"
       # cpp-driver is built with -Werror, but OpenSSL 4.1 and Clang 20 added warnings for its code.
       # Do not use -Wno-error=xxx here. GCC rejects it when xxx is unknown.
       # GCC 9 and older also reject an unknown -Wno-xxx when they show any other warning.

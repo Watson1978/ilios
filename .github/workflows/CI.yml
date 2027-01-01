@@ -131,6 +131,31 @@ jobs:
     - name: Check that OpenSSL 1.1.1 is used
       run: ldd tmp/*/ilios/*/cpp-driver/lib/libcassandra.so | grep libssl.so.1.1
 
+  build-linux-ccache:
+    needs: ruby-versions
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    name: Linux, ccache
+    steps:
+    - uses: actions/checkout@v7
+    - name: Set up Ruby
+      uses: ruby/setup-ruby@v1
+      with:
+        ruby-version: ${{ needs.ruby-versions.outputs.latest }}
+        bundler-cache: true
+    - name: Install ccache
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y ccache
+    - name: Build with ccache
+      run: bundle exec rake compile
+      env:
+        CC: ccache gcc
+        CXX: ccache g++ -std=gnu++11
+    - name: Check that ccache is used
+      run: ccache --print-stats | grep -E '^cache_miss\s+[1-9]'
+
   test-macos:
     needs: ruby-versions
     runs-on: macos-latest

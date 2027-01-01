@@ -408,9 +408,27 @@ static VALUE result_convert_row(const CassResult *result, const CassRow *row, si
     return hash;
 }
 
+static void result_iterator_destroy(void *ptr)
+{
+    cass_iterator_free((CassIterator *)ptr);
+}
+
+static const rb_data_type_t result_iterator_data_type = {
+    "Ilios::Cassandra::Result/iterator",
+    {
+        NULL,
+        result_iterator_destroy,
+    },
+    0, 0,
+    RUBY_TYPED_FREE_IMMEDIATELY | RUBY_TYPED_WB_PROTECTED,
+};
+
 struct result_each_arg {
     result_page *page;
     CassIterator *iterator;
+    // Owns the iterator. If an Enumerator is discarded before it reaches the end,
+    // rb_ensure does not call result_each_ensure, and the GC frees the iterator.
+    VALUE iterator_obj;
 };
 
 static VALUE result_each_body(VALUE a)
@@ -429,6 +447,7 @@ static VALUE result_each_ensure(VALUE a)
 {
     struct result_each_arg *args = (struct result_each_arg *)a;
 
+    RTYPEDDATA_DATA(args->iterator_obj) = NULL;
     cass_iterator_free(args->iterator);
     RUBY_ATOMIC_DEC(args->page->readers);
     return Qnil;
@@ -451,7 +470,9 @@ static VALUE result_each(VALUE self)
 
     page_obj = cassandra_result->page_obj;
     args.page = result_page_get(page_obj);
+    args.iterator_obj = TypedData_Wrap_Struct(0, &result_iterator_data_type, NULL);
     args.iterator = cass_iterator_from_result(args.page->result);
+    RTYPEDDATA_DATA(args.iterator_obj) = args.iterator;
     RUBY_ATOMIC_INC(args.page->readers);
     rb_ensure(result_each_body, (VALUE)&args, result_each_ensure, (VALUE)&args);
     RB_GC_GUARD(page_obj);

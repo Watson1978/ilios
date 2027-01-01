@@ -140,6 +140,21 @@ class ResultTest < Minitest::Test
     assert_equal(pages[3], result.to_a)
   end
 
+  # The Valgrind job reports a leak when a discarded Enumerator does not free its iterator.
+  # Valgrind cannot find the leak while the stack of the old fiber has the pointer.
+  # Run the GC each time, so that the next fiber overwrites the stack.
+  def test_discarded_enumerator
+    result = Ilios::Cassandra.session.execute(prepare_paging_statement)
+    rows = result.to_a
+
+    10.times do
+      assert_equal(rows.first, result.each.next)
+      GC.start
+    end
+
+    assert_equal(rows, result.to_a)
+  end
+
   def test_next_page_from_multiple_threads
     statement = prepare_paging_statement
     pages = read_pages(statement)

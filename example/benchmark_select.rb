@@ -143,21 +143,21 @@ end
 =begin
 ## Environment
 - OS: CachyOS x86_64
-- Kernel: Linux 7.1.1-2-cachyos
+- Kernel: Linux 7.4.0-6-cachyos
 - CPU: Intel(R) Core(TM) Ultra 9 275HX
-- Compiler: 16.1.1
-- Ruby: ruby 4.0.5
+- Compiler: 16.2.1
+- Ruby: ruby 4.1.0
 
 ## Results
 ### cassandra-driver
 $ RUN=cassandra ruby benchmark_select.rb
 Calculating -------------------------------------
-      cassandra-driver:execute (batch=100)      1.763 (± 0.0%) i/s  (567.20 ms/i) -     36.000 in  20.419075s
-cassandra-driver:execute_async (batch=100)      4.888 (± 0.0%) i/s  (204.58 ms/i) -     98.000 in  20.049122s
+      cassandra-driver:execute (batch=100)      1.828 (± 0.0%) i/s  (546.98 ms/i) -     37.000 in  20.238407s
+cassandra-driver:execute_async (batch=100)      4.285 (± 0.0%) i/s  (233.35 ms/i) -     86.000 in  20.068260s
 
 ### ilios
 $ RUN=ilios ruby benchmark_select.rb
 Calculating -------------------------------------
-      ilios:execute (batch=100)      3.212 (± 0.0%) i/s  (311.36 ms/i) -     65.000 in  20.238291s
-ilios:execute_async (batch=100)     18.662 (± 5.4%) i/s   (53.58 ms/i) -    374.000 in  20.040410s
+      ilios:execute (batch=100)      3.330 (± 0.0%) i/s  (300.26 ms/i) -     67.000 in  20.117672s
+ilios:execute_async (batch=100)     21.158 (± 4.7%) i/s   (47.26 ms/i) -    424.000 in  20.039233s
 =end

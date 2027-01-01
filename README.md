@@ -190,6 +190,32 @@ session = cluster.connect
 
 See the RBS signatures in `sig/ilios.rbs` for the full list of options.
 
+### TLS
+
+Without TLS, everything is sent in plain text, including the username and password given to `credentials`.
+Use `Cluster#ssl` to enable TLS. The certificates and the private key are given in PEM format:
+
+```ruby
+cluster = Ilios::Cassandra::Cluster.new
+cluster.hosts(['192.0.2.1', '192.0.2.2'])
+cluster.ssl(
+  ca_cert: File.read('/path/to/ca.pem'),
+  # The following options are needed only if the nodes require a client certificate.
+  cert: File.read('/path/to/client.pem'),
+  private_key: File.read('/path/to/client.key'),
+  private_key_password: 'password' # if the private key is encrypted
+)
+session = cluster.connect
+```
+
+- The settings belong to `Cluster` and are used for the connections to all nodes. Each node can have a different server certificate, but the client certificate is the same for all nodes.
+- If the server certificates are issued by different CAs, concatenate the CA certificates and give them to `ca_cert`. When a node has a certificate that cannot be verified, `connect` can still succeed with the other nodes. That node is not used, and the reason is written only to the error log.
+- The CA certificates installed in the OS are not used unless they are given to `ca_cert`.
+- The certificate of each node must contain the IP address that clients use to connect to the node in its Subject Alternative Name. Host names cannot be checked. If your certificates do not contain IP addresses, give `verify_identity: false`. Then `ilios` accepts any valid certificate issued by the CA.
+- If a TLS error occurs when a session reconnects to a node, for example because the certificate has expired, the session never uses the node again. After you fix the problem, call `connect` to create a new session.
+- TLS 1.3 is not supported. The nodes must accept TLS 1.2.
+- Calling `Cluster#ssl` again replaces all of the TLS settings. Sessions that are already connected keep the previous settings.
+
 ### Synchronous API
 `Ilios::Cassandra::Session#prepare` and `Ilios::Cassandra::Session#execute` are provided as synchronous API.
 

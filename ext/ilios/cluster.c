@@ -296,6 +296,7 @@ static VALUE cluster_constant_speculative_execution_policy(VALUE self, VALUE con
 
 /**
  * Sets credentials for plain text authentication.
+ * They are sent in plain text unless TLS is enabled with {#ssl}.
  *
  * @param username [String] A username.
  * @param password [String] A password.
@@ -311,6 +312,50 @@ static VALUE cluster_credentials(VALUE self, VALUE username, VALUE password)
     // (cluster_config.cpp: cass_cluster_set_credentials_n), so the Ruby
     // strings do not need to be retained.
     cass_cluster_set_credentials(cassandra_cluster->cluster, StringValueCStr(username), StringValueCStr(password));
+
+    return self;
+}
+
+static void cluster_check_ssl_error(CassSsl *ssl, CassError error, const char *name)
+{
+    if (error != CASS_OK) {
+        cass_ssl_free(ssl);
+    }
+    cluster_check_error(error, name);
+}
+
+// Cluster#ssl in lib/ilios/cluster.rb checks the arguments and calls this.
+static VALUE cluster_set_ssl(VALUE self, VALUE ca_cert, VALUE cert, VALUE private_key, VALUE verify_identity)
+{
+    CassandraCluster *cassandra_cluster;
+    CassSsl *ssl;
+    int verify_flags = CASS_SSL_VERIFY_PEER_CERT;
+
+    rb_check_frozen(self);
+    GET_CLUSTER(self, cassandra_cluster);
+    StringValue(ca_cert);
+    if (!NIL_P(cert)) {
+        StringValue(cert);
+        StringValue(private_key);
+    }
+    if (RTEST(verify_identity)) {
+        // Do not use PEER_IDENTITY alone. It accepts a certificate of any CA.
+        verify_flags |= CASS_SSL_VERIFY_PEER_IDENTITY;
+    }
+
+    ssl = cass_ssl_new();
+    cass_ssl_set_verify_flags(ssl, verify_flags);
+#if CASS_VERSION_MAJOR > 2 || (CASS_VERSION_MAJOR == 2 && CASS_VERSION_MINOR >= 17)
+    // OpenSSL 1.1.1 allows TLS 1.0 by default. Older drivers do not have this function.
+    cluster_check_ssl_error(ssl, cass_ssl_set_min_protocol_version(ssl, CASS_SSL_VERSION_TLS1_2), "TLS version");
+#endif
+    cluster_check_ssl_error(ssl, cass_ssl_add_trusted_cert_n(ssl, RSTRING_PTR(ca_cert), RSTRING_LEN(ca_cert)), "ca_cert");
+    if (!NIL_P(cert)) {
+        cluster_check_ssl_error(ssl, cass_ssl_set_cert_n(ssl, RSTRING_PTR(cert), RSTRING_LEN(cert)), "cert");
+        cluster_check_ssl_error(ssl, cass_ssl_set_private_key_n(ssl, RSTRING_PTR(private_key), RSTRING_LEN(private_key), NULL, 0), "private_key");
+    }
+    cass_cluster_set_ssl(cassandra_cluster->cluster, ssl);
+    cass_ssl_free(ssl);
 
     return self;
 }
@@ -751,6 +796,7 @@ void Init_cluster(void)
     rb_define_method(cCluster, "resolve_timeout", cluster_resolve_timeout, 1);
     rb_define_method(cCluster, "constant_speculative_execution_policy", cluster_constant_speculative_execution_policy, 2);
     rb_define_method(cCluster, "credentials", cluster_credentials, 2);
+    rb_define_private_method(cCluster, "set_ssl", cluster_set_ssl, 4);
     rb_define_method(cCluster, "consistency", cluster_consistency, 1);
     rb_define_method(cCluster, "serial_consistency", cluster_serial_consistency, 1);
     rb_define_method(cCluster, "num_threads_io", cluster_num_threads_io, 1);

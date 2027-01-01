@@ -1,10 +1,16 @@
 # frozen_string_literal: true
 
+require_relative 'certificate_authority'
 require_relative 'helper'
 require_relative 'stalling_proxy'
 require 'timeout'
 
 class ClusterTest < Minitest::Test
+  # CASS_ERROR_SSL_INVALID_PEER_CERT and CASS_ERROR_SSL_IDENTITY_MISMATCH in cassandra.h
+  SSL_INVALID_PEER_CERT = 0x03000004
+  SSL_IDENTITY_MISMATCH = 0x03000005
+  private_constant :SSL_INVALID_PEER_CERT, :SSL_IDENTITY_MISMATCH
+
   def test_uninitialized_cluster
     assert_raises(RuntimeError) { Ilios::Cassandra::Cluster.allocate.port(9042) }
     assert_raises(RuntimeError) { Ilios::Cassandra::Cluster.allocate.hosts([CASSANDRA_HOST]) }
@@ -19,11 +25,12 @@ class ClusterTest < Minitest::Test
     cluster.hosts([CASSANDRA_HOST])
     cluster.freeze
 
-    (Ilios::Cassandra::Cluster.instance_methods(false) - [:connect]).each do |name|
+    (Ilios::Cassandra::Cluster.instance_methods(false) - %i[connect ssl]).each do |name|
       args = Array.new(cluster.method(name).arity)
 
       assert_raises(FrozenError, name.to_s) { cluster.public_send(name, *args) }
     end
+    assert_raises(FrozenError) { cluster.ssl(ca_cert: CertificateAuthority.new.cert.to_pem) }
     assert_raises(FrozenError) { cluster.__send__(:initialize) }
 
     assert_kind_of(Ilios::Cassandra::Session, cluster.connect)
@@ -263,6 +270,116 @@ class ClusterTest < Minitest::Test
     cluster.port(CASSANDRA_AUTH_PORT)
 
     assert_raises(Ilios::Cassandra::ConnectError) { cluster.connect }
+  end
+
+  def test_ssl
+    cluster = Ilios::Cassandra::Cluster.new
+    ca = CertificateAuthority.new
+    ca_cert = ca.cert.to_pem
+    cert, key = ca.issue
+    cert = cert.to_pem
+    private_key = key.private_to_pem
+
+    assert_raises(ArgumentError) { cluster.ssl }
+    assert_raises(ArgumentError) { cluster.ssl(ca_cert) }
+    assert_raises(ArgumentError) { cluster.ssl(ca_cert: ca_cert, unknown: 1) }
+    assert_raises(ArgumentError) { cluster.ssl(ca_cert: '/path/to/ca.pem') }
+    assert_raises(ArgumentError) { cluster.ssl(ca_cert: ca_cert, cert: cert) }
+    assert_raises(ArgumentError) { cluster.ssl(ca_cert: ca_cert, private_key: private_key) }
+    assert_raises(ArgumentError) { cluster.ssl(ca_cert: ca_cert, cert: 'invalid', private_key: private_key) }
+    assert_raises(ArgumentError) { cluster.ssl(ca_cert: ca_cert, cert: cert, private_key: 'invalid') }
+    assert_raises(ArgumentError) { cluster.ssl(ca_cert: ca_cert, cert: cert, private_key: ca.issue.last.to_pem) }
+    assert_raises(ArgumentError) { cluster.ssl(ca_cert: ca_cert, cert: cert, private_key: key.public_to_pem) }
+    assert_raises(ArgumentError) { cluster.ssl(ca_cert: ca_cert, cert: cert, private_key: private_key, private_key_password: 'a' * 1025) }
+    assert_raises(ArgumentError) { cluster.ssl(ca_cert: "#{ca_cert}#{ca_cert.chomp}#{ca_cert}") }
+    assert_raises(TypeError) { cluster.ssl(ca_cert: nil) }
+    assert_raises(TypeError) { cluster.ssl(ca_cert: ca_cert, cert: 1, private_key: private_key) }
+
+    assert_same(cluster, cluster.ssl(ca_cert: ca_cert))
+    assert_same(cluster, cluster.ssl(ca_cert: ca_cert, cert: cert, private_key: private_key, private_key_password: nil))
+  end
+
+  def test_connect_with_ssl
+    ca = CertificateAuthority.new
+
+    StallingProxy.open(ssl_context: ca.server_context('127.0.0.1')) do |proxy|
+      cluster = proxy.cluster
+
+      assert_raises(Ilios::Cassandra::ConnectError) { cluster.connect }
+
+      cluster.ssl(ca_cert: CertificateAuthority.new.cert.to_pem + ca.cert.to_pem)
+      session = cluster.connect
+
+      assert_equal(1, session.execute(session.prepare('SELECT release_version FROM system.local')).count)
+    end
+  end
+
+  def test_connect_with_ssl_verifies_certificate
+    ca = CertificateAuthority.new
+    other_ca_cert = CertificateAuthority.new.cert.to_pem
+
+    StallingProxy.open(ssl_context: ca.server_context('127.0.0.1')) do |proxy|
+      [true, false].each do |verify_identity|
+        cluster = proxy.cluster.ssl(ca_cert: other_ca_cert, verify_identity: verify_identity)
+        error = assert_raises(Ilios::Cassandra::ConnectError) { cluster.connect }
+
+        assert_equal(SSL_INVALID_PEER_CERT, error.code)
+      end
+    end
+  end
+
+  def test_connect_with_ssl_verifies_identity
+    ca = CertificateAuthority.new
+    ca_cert = ca.cert.to_pem
+
+    StallingProxy.open(ssl_context: ca.server_context('192.0.2.1')) do |proxy|
+      [{}, { verify_identity: true }, { verify_identity: nil }].each do |options|
+        error = assert_raises(Ilios::Cassandra::ConnectError) { proxy.cluster.ssl(ca_cert: ca_cert, **options).connect }
+
+        assert_equal(SSL_IDENTITY_MISMATCH, error.code)
+      end
+
+      assert_kind_of(Ilios::Cassandra::Session, proxy.cluster.ssl(ca_cert: ca_cert, verify_identity: false).connect)
+    end
+  end
+
+  def test_connect_with_ssl_client_certificate
+    ca = CertificateAuthority.new
+    ca_cert = ca.cert.to_pem
+    cert, private_key = ca.issue
+    encrypted_key = private_key.private_to_pem(OpenSSL::Cipher.new('aes-256-cbc'), 'password')
+    context = ca.server_context('127.0.0.1')
+    context.cert_store = OpenSSL::X509::Store.new.add_cert(ca.cert)
+    context.verify_mode = OpenSSL::SSL::VERIFY_PEER | OpenSSL::SSL::VERIFY_FAIL_IF_NO_PEER_CERT
+
+    StallingProxy.open(ssl_context: context) do |proxy|
+      cluster = proxy.cluster
+
+      assert_raises(Ilios::Cassandra::ConnectError) { cluster.ssl(ca_cert: ca_cert).connect }
+      assert_raises(ArgumentError) { cluster.ssl(ca_cert: ca_cert, cert: cert.to_pem, private_key: encrypted_key) }
+      assert_raises(ArgumentError) { cluster.ssl(ca_cert: ca_cert, cert: cert.to_pem, private_key: encrypted_key, private_key_password: 'wrong') }
+
+      cluster.ssl(ca_cert: ca_cert, cert: cert.to_pem, private_key: encrypted_key, private_key_password: 'password')
+
+      assert_kind_of(Ilios::Cassandra::Session, cluster.connect)
+    end
+  end
+
+  def test_ssl_replaces_previous_settings
+    ca = CertificateAuthority.new
+    other_ca_cert = CertificateAuthority.new.cert.to_pem
+
+    StallingProxy.open(ssl_context: ca.server_context('127.0.0.1')) do |proxy|
+      cluster = proxy.cluster.ssl(ca_cert: other_ca_cert)
+      cluster.ssl(ca_cert: ca.cert.to_pem)
+
+      assert_raises(ArgumentError) { cluster.ssl(ca_cert: 'invalid') }
+      assert_kind_of(Ilios::Cassandra::Session, cluster.connect)
+
+      cluster.ssl(ca_cert: other_ca_cert)
+
+      assert_raises(Ilios::Cassandra::ConnectError) { cluster.connect }
+    end
   end
 
   def test_connect

@@ -43,6 +43,7 @@ module Ilios
       def resolve_timeout: (Integer) -> self
       def constant_speculative_execution_policy: (Integer, Integer) -> self
       def credentials: (String, String) -> self
+      def ssl: (ca_cert: String, ?cert: String?, ?private_key: String?, ?private_key_password: String?, ?verify_identity: bool?) -> self
       def consistency: (Integer | Symbol) -> self
       def serial_consistency: (Integer | Symbol) -> self
       def num_threads_io: (Integer) -> self

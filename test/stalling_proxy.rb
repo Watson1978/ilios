@@ -1,18 +1,21 @@
 # frozen_string_literal: true
 
+require 'openssl'
 require 'socket'
 
 # Forwards connections to Cassandra. It can hold back the responses to act like
 # a server that does not answer, or change them to act like a broken server.
 class StallingProxy
-  def self.open
-    proxy = new
+  def self.open(ssl_context: nil)
+    proxy = new(ssl_context)
     yield(proxy)
   ensure
     proxy&.close
   end
 
-  def initialize
+  # Uses TLS for the connections from the driver when ssl_context is given.
+  def initialize(ssl_context)
+    @ssl_context = ssl_context
     @server = TCPServer.new('127.0.0.1', 0)
     @mutex = Mutex.new
     @resumed = ConditionVariable.new
@@ -63,9 +66,11 @@ class StallingProxy
 
   def accept_connections
     loop do
-      client = @server.accept
+      client = accept_client
+      next unless client
+
       cassandra = TCPSocket.new(CASSANDRA_HOST, 9042)
-      @mutex.synchronize { @sockets.push(client, cassandra) }
+      @mutex.synchronize { @sockets.push(cassandra) }
       forward(client, cassandra) { client.readpartial(65_536) }
       forward(cassandra, client) do
         response = read_response(cassandra)
@@ -76,12 +81,26 @@ class StallingProxy
     end
   end
 
+  def accept_client
+    client = @server.accept
+    if @ssl_context
+      client = OpenSSL::SSL::SSLSocket.new(client, @ssl_context)
+      client.sync_close = true
+    end
+    @mutex.synchronize { @sockets.push(client) }
+    client.accept if @ssl_context
+    client
+  rescue OpenSSL::SSL::SSLError, SystemCallError
+    client&.close
+    nil
+  end
+
   def forward(from, to)
     Thread.new do
       # Closing the sockets can raise other errors than IOError here.
       Thread.current.report_on_exception = false
       loop { to.write(yield) }
-    rescue IOError, SystemCallError
+    rescue IOError, SystemCallError, OpenSSL::SSL::SSLError
       from.close
       to.close
     end
